@@ -63,7 +63,7 @@ export function FlipCard({
         {/* Card Back (Unflipped) */}
         <div
           aria-hidden={isFlipped}
-          className={`card-face card-face-back flex flex-col items-center justify-between p-6 select-none overflow-hidden ${
+          className={`card-face card-face-back flex flex-col items-center justify-between px-7 py-8 select-none overflow-hidden ${
             isFlipped ? 'pointer-events-none' : 'pointer-events-auto'
           }`}
           style={{
@@ -74,33 +74,32 @@ export function FlipCard({
             <CardBackArt tier={tier} />
           </div>
 
-          <div className="relative text-center mt-2">
+          <div className="relative text-center mt-1">
             <span
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium tracking-wide"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs font-semibold tracking-wide bg-[#141923]/85"
               style={{
-                backgroundColor: `${meta.accentHex}20`,
                 color: meta.accentHex,
-                border: `1px solid ${meta.accentHex}44`,
+                border: `1px solid ${meta.accentHex}55`,
               }}
             >
               {meta.label}
             </span>
           </div>
 
-          <div className="relative text-center px-3">
+          <div className="relative text-center px-2 mt-14">
             {isDepleted ? (
               <div className="space-y-3">
-                <p className="font-serif-card text-lg text-[#EDEAE3]">
+                <p className="font-serif-card text-lg font-semibold text-[#F8F5EE]">
                   這一疊牌已全部聊完
                 </p>
-                <p className="text-xs text-[#9DA6B8] leading-relaxed">
+                <p className="text-[13px] text-[#D7DCE6] leading-relaxed">
                   可以切換到下一個星等繼續深入，或重新洗牌再抽一次。
                 </p>
                 {canFlip && (
                   <button
                     type="button"
                     onClick={onResetDeck}
-                    className="mt-1 px-4 py-2 rounded-full text-xs font-medium bg-white/10 hover:bg-white/15 text-[#EDEAE3] transition-colors cursor-pointer"
+                    className="mt-1 px-4 py-2 rounded-full text-xs font-semibold bg-white/15 hover:bg-white/20 text-[#F8F5EE] transition-colors cursor-pointer"
                   >
                     重新洗這一疊牌
                   </button>
@@ -114,17 +113,17 @@ export function FlipCard({
                 tabIndex={isFlipped ? -1 : 0}
                 className="group flex flex-col items-center gap-3 focus:outline-none disabled:cursor-default cursor-pointer"
               >
-                <span className="font-serif-card text-2xl font-semibold text-[#EDEAE3] tracking-wide">
+                <span className="font-serif-card text-[26px] font-semibold text-[#F8F5EE] tracking-wide drop-shadow-[0_2px_8px_rgba(0,0,0,0.65)]">
                   {currentPlayer ? `輪到 ${currentPlayer.name}` : '準備抽牌'}
                 </span>
-                <span className="text-xs text-[#9DA6B8] max-w-[210px] leading-relaxed">
+                <span className="text-[13px] text-[#D7DCE6] max-w-[230px] leading-relaxed drop-shadow-[0_1px_4px_rgba(0,0,0,0.55)]">
                   {canFlip
                     ? `輕點牌面，翻開一張「${meta.label}」`
                     : `等待 ${currentPlayer?.name ?? '目前玩家'} 翻開這一輪的卡牌`}
                 </span>
                 {canFlip && (
                   <span
-                    className="mt-2 inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full text-sm font-medium transition-transform group-active:scale-95"
+                    className="mt-2 inline-flex items-center gap-1.5 px-6 py-2.5 rounded-full text-sm font-semibold shadow-lg transition-transform group-active:scale-95"
                     style={{
                       backgroundColor: meta.accentHex,
                       color: '#141923',
@@ -137,7 +136,7 @@ export function FlipCard({
             )}
           </div>
 
-          <div className="relative text-[11px] text-[#9DA6B8]/80 mb-1">
+          <div className="relative text-xs font-medium text-[#C4CCD9] mb-1">
             {meta.subtitle}
           </div>
         </div>
