@@ -10,6 +10,7 @@ import {
   DailyRoomEvent,
   DailyRoomTransport,
   DailyTopicMetaPayload,
+  extractTopicMeta,
 } from './dailyRoomTransport';
 import { generateRoomCode, normalizeRoomCode, SyncStatus } from './transport';
 
@@ -21,7 +22,10 @@ function createClientId(): string {
 
 interface UseDailyRoomSyncOptions {
   activeTopic: DailyTopicRecord | null;
-  onReceiveSyncedTopic: (topic: DailyTopicRecord) => void;
+  onReceiveSyncedTopic: (
+    topic: DailyTopicRecord,
+    options?: { switchActive?: boolean; notice?: string }
+  ) => void;
 }
 
 export interface UseDailyRoomSyncResult {
@@ -35,8 +39,8 @@ export interface UseDailyRoomSyncResult {
   resyncNow: () => void;
   leaveRoom: () => void;
   pushTopicUpdate: (topic: DailyTopicRecord) => void;
-  sendEntryToRoom: (entry: DailyEntry) => void;
-  sendDeleteEntryToRoom: (entryId: string) => void;
+  sendEntryToRoom: (topicId: string, entry: DailyEntry) => void;
+  sendDeleteEntryToRoom: (topicId: string, entryId: string) => void;
 }
 
 function sanitizeMeta(raw: DailyTopicMetaPayload): DailyTopicMetaPayload | null {
@@ -82,46 +86,84 @@ export function useDailyRoomSync({
   const transportRef = useRef<DailyRoomTransport | null>(null);
   const roleRef = useRef<DailyRoomRole>('off');
   const activeTopicRef = useRef<DailyTopicRecord | null>(activeTopic);
-  const syncedMetaRef = useRef<DailyTopicMetaPayload | null>(null);
-  const entriesMapRef = useRef<Map<string, DailyEntry>>(new Map());
-  const deletedIdsRef = useRef<Set<string>>(new Set());
+  const currentRoomTopicIdRef = useRef<string | null>(null);
+  const metaByTopicRef = useRef<Map<string, DailyTopicMetaPayload>>(new Map());
+  const entriesByTopicRef = useRef<Map<string, Map<string, DailyEntry>>>(
+    new Map()
+  );
+  const deletedByTopicRef = useRef<Map<string, Set<string>>>(new Map());
   const onReceiveRef = useRef(onReceiveSyncedTopic);
+  const postUploadResyncTimerRef = useRef<number | null>(null);
 
   activeTopicRef.current = activeTopic;
   onReceiveRef.current = onReceiveSyncedTopic;
 
   useEffect(() => {
     return () => {
+      if (postUploadResyncTimerRef.current !== null) {
+        window.clearTimeout(postUploadResyncTimerRef.current);
+      }
       transportRef.current?.destroy();
       transportRef.current = null;
     };
   }, []);
 
-  const emitMergedTopic = useCallback(() => {
-    if (roleRef.current === 'guest' && !syncedMetaRef.current) {
-      return;
+  const getEntryBucket = (topicId: string): Map<string, DailyEntry> => {
+    let bucket = entriesByTopicRef.current.get(topicId);
+    if (!bucket) {
+      bucket = new Map();
+      entriesByTopicRef.current.set(topicId, bucket);
     }
-    const base = syncedMetaRef.current ?? activeTopicRef.current;
-    if (!base) return;
-    const now = Date.now();
-    const entries = Array.from(entriesMapRef.current.values())
-      .filter((e) => !deletedIdsRef.current.has(e.id))
-      .sort((a, b) => a.createdAt - b.createdAt);
+    return bucket;
+  };
 
-    const merged: DailyTopicRecord = {
-      id: base.id,
-      kind: base.kind ?? 'photo',
-      dateKey: base.dateKey,
-      promptId: base.promptId,
-      prompt: base.prompt,
-      category: base.category,
-      createdAt: base.createdAt,
-      expiresAt: Math.max(base.expiresAt, now + DAILY_RETENTION_MS),
-      entries,
-    };
+  const getDeletedBucket = (topicId: string): Set<string> => {
+    let bucket = deletedByTopicRef.current.get(topicId);
+    if (!bucket) {
+      bucket = new Set();
+      deletedByTopicRef.current.set(topicId, bucket);
+    }
+    return bucket;
+  };
 
-    activeTopicRef.current = merged;
-    onReceiveRef.current(merged);
+  const buildTopicRecord = useCallback(
+    (topicId: string): DailyTopicRecord | null => {
+      const meta = metaByTopicRef.current.get(topicId);
+      if (!meta) return null;
+
+      const now = Date.now();
+      const deleted = deletedByTopicRef.current.get(topicId);
+      const bucket = entriesByTopicRef.current.get(topicId);
+      const entries = bucket
+        ? Array.from(bucket.values())
+            .filter((e) => !deleted?.has(e.id))
+            .sort((a, b) => a.createdAt - b.createdAt)
+        : [];
+
+      return {
+        id: meta.id,
+        kind: meta.kind,
+        dateKey: meta.dateKey,
+        promptId: meta.promptId,
+        prompt: meta.prompt,
+        category: meta.category,
+        createdAt: meta.createdAt,
+        expiresAt: Math.max(meta.expiresAt, now + DAILY_RETENTION_MS),
+        entries,
+      };
+    },
+    []
+  );
+
+  const scheduleAutoResync = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (postUploadResyncTimerRef.current !== null) {
+      window.clearTimeout(postUploadResyncTimerRef.current);
+    }
+    postUploadResyncTimerRef.current = window.setTimeout(() => {
+      postUploadResyncTimerRef.current = null;
+      transportRef.current?.resyncNow(false);
+    }, 450);
   }, []);
 
   const handleRoomEvent = useCallback(
@@ -129,58 +171,125 @@ export function useDailyRoomSync({
       if (event.type === 'META') {
         const cleanMeta = sanitizeMeta(event.meta);
         if (!cleanMeta) return;
-        syncedMetaRef.current = cleanMeta;
-        emitMergedTopic();
+        const prevMeta = metaByTopicRef.current.get(cleanMeta.id);
+        const switchedTopic = currentRoomTopicIdRef.current !== cleanMeta.id;
+        const promptChanged = prevMeta && prevMeta.prompt !== cleanMeta.prompt;
+
+        metaByTopicRef.current.set(cleanMeta.id, cleanMeta);
+        currentRoomTopicIdRef.current = cleanMeta.id;
+
+        const record = buildTopicRecord(cleanMeta.id);
+        if (record) {
+          activeTopicRef.current = record;
+          onReceiveRef.current(record, {
+            switchActive: true,
+            notice:
+              switchedTopic || promptChanged
+                ? '房間主題已同步更新 ✓'
+                : undefined,
+          });
+        }
         return;
       }
 
       if (event.type === 'UPSERT_ENTRY') {
         const cleanEntry = sanitizeDailyEntry(event.entry);
-        if (!cleanEntry) return;
-        deletedIdsRef.current.delete(cleanEntry.id);
-        entriesMapRef.current.set(cleanEntry.id, cleanEntry);
-        emitMergedTopic();
+        if (!cleanEntry || !event.topicId) return;
+
+        const deleted = getDeletedBucket(event.topicId);
+        const bucket = getEntryBucket(event.topicId);
+        const isBrandNew = !bucket.has(cleanEntry.id);
+
+        deleted.delete(cleanEntry.id);
+        bucket.set(cleanEntry.id, cleanEntry);
+
+        const record = buildTopicRecord(event.topicId);
+        if (record) {
+          const isCurrentRoomTopic =
+            currentRoomTopicIdRef.current === event.topicId;
+          if (isCurrentRoomTopic) {
+            activeTopicRef.current = record;
+          }
+          onReceiveRef.current(record, {
+            switchActive: isCurrentRoomTopic,
+            notice: isBrandNew
+              ? `已同步 ${cleanEntry.authorName} 的最新照片／留言 ✓`
+              : undefined,
+          });
+        }
+        // After receiving a brand-new remote upload, ensure our socket & state stay fresh
+        if (isBrandNew) {
+          scheduleAutoResync();
+        }
         return;
       }
 
       if (event.type === 'DELETE_ENTRY' && event.entryId) {
-        if (deletedIdsRef.current.has(event.entryId)) return;
-        deletedIdsRef.current.add(event.entryId);
-        entriesMapRef.current.delete(event.entryId);
-        emitMergedTopic();
+        const targetTopicId =
+          event.topicId || currentRoomTopicIdRef.current || '';
+        if (!targetTopicId) return;
+        const deleted = getDeletedBucket(targetTopicId);
+        if (deleted.has(event.entryId)) return;
+
+        deleted.add(event.entryId);
+        getEntryBucket(targetTopicId).delete(event.entryId);
+
+        const record = buildTopicRecord(targetTopicId);
+        if (record) {
+          const isCurrentRoomTopic =
+            currentRoomTopicIdRef.current === targetTopicId;
+          if (isCurrentRoomTopic) {
+            activeTopicRef.current = record;
+          }
+          onReceiveRef.current(record, {
+            switchActive: isCurrentRoomTopic,
+          });
+        }
         return;
       }
 
       if (event.type === 'SYNC_REQ') {
-        // Any phone that already holds the room topic immediately shares
-        // current meta + all entries so late joiners see every existing photo!
-        const meta = syncedMetaRef.current;
         const transport = transportRef.current;
-        if (!transport || !meta) return;
-        const entries = Array.from(entriesMapRef.current.values()).filter(
-          (e) => !deletedIdsRef.current.has(e.id)
-        );
-        transport.publishFullTopic({
-          ...meta,
-          entries,
-        });
+        const activeId = currentRoomTopicIdRef.current;
+        if (!transport || !activeId) return;
+        const record = buildTopicRecord(activeId);
+        if (record) {
+          transport.publishFullTopic(record);
+        }
       }
     },
-    [emitMergedTopic]
+    [buildTopicRecord, scheduleAutoResync]
   );
 
   const destroyTransport = useCallback(() => {
+    if (postUploadResyncTimerRef.current !== null) {
+      window.clearTimeout(postUploadResyncTimerRef.current);
+      postUploadResyncTimerRef.current = null;
+    }
     transportRef.current?.destroy();
     transportRef.current = null;
-    syncedMetaRef.current = null;
-    entriesMapRef.current.clear();
-    deletedIdsRef.current.clear();
+    currentRoomTopicIdRef.current = null;
+    metaByTopicRef.current.clear();
+    entriesByTopicRef.current.clear();
+    deletedByTopicRef.current.clear();
     setRole('off');
     roleRef.current = 'off';
     setRoomCode(null);
     setSyncStatus('idle');
     setSyncDetail('');
     setPeerCount(1);
+  }, []);
+
+  const seedLocalTopic = useCallback((topic: DailyTopicRecord) => {
+    const meta = extractTopicMeta(topic);
+    metaByTopicRef.current.set(topic.id, meta);
+    currentRoomTopicIdRef.current = topic.id;
+    const bucket = getEntryBucket(topic.id);
+    const merged = mergeDailyEntries(Array.from(bucket.values()), topic.entries);
+    entriesByTopicRef.current.set(
+      topic.id,
+      new Map(merged.map((e) => [e.id, e]))
+    );
   }, []);
 
   const startTransport = useCallback(
@@ -193,19 +302,7 @@ export function useDailyRoomSync({
 
       const current = activeTopicRef.current;
       if (nextRole === 'host' && current) {
-        syncedMetaRef.current = {
-          id: current.id,
-          kind: current.kind ?? 'photo',
-          dateKey: current.dateKey,
-          promptId: current.promptId,
-          prompt: current.prompt,
-          category: current.category,
-          createdAt: current.createdAt,
-          expiresAt: current.expiresAt,
-        };
-        for (const e of current.entries) {
-          entriesMapRef.current.set(e.id, e);
-        }
+        seedLocalTopic(current);
       }
 
       const transport = new DailyRoomTransport(code, clientIdRef.current, {
@@ -225,7 +322,7 @@ export function useDailyRoomSync({
         transport.publishFullTopic(current);
       }
     },
-    [destroyTransport, handleRoomEvent]
+    [destroyTransport, handleRoomEvent, seedLocalTopic]
   );
 
   const openRoom = useCallback(() => {
@@ -242,40 +339,49 @@ export function useDailyRoomSync({
     [startTransport]
   );
 
-  const pushTopicUpdate = useCallback((topic: DailyTopicRecord) => {
-    activeTopicRef.current = topic;
-    syncedMetaRef.current = {
-      id: topic.id,
-      kind: topic.kind ?? 'photo',
-      dateKey: topic.dateKey,
-      promptId: topic.promptId,
-      prompt: topic.prompt,
-      category: topic.category,
-      createdAt: topic.createdAt,
-      expiresAt: topic.expiresAt,
-    };
-    const merged = mergeDailyEntries(
-      Array.from(entriesMapRef.current.values()),
-      topic.entries
-    );
-    entriesMapRef.current = new Map(merged.map((e) => [e.id, e]));
-    transportRef.current?.publishTopicMeta(topic);
-  }, []);
+  const pushTopicUpdate = useCallback(
+    (topic: DailyTopicRecord) => {
+      activeTopicRef.current = topic;
+      seedLocalTopic(topic);
+      // Broadcast full topic (meta + its own scoped entries) so switching or
+      // rerolling keeps each topic's photos & comments strictly together!
+      transportRef.current?.publishFullTopic(topic);
+      scheduleAutoResync();
+    },
+    [scheduleAutoResync, seedLocalTopic]
+  );
 
-  const sendEntryToRoom = useCallback((entry: DailyEntry) => {
-    deletedIdsRef.current.delete(entry.id);
-    entriesMapRef.current.set(entry.id, entry);
-    transportRef.current?.publishEntry(entry);
-  }, []);
+  const sendEntryToRoom = useCallback(
+    (topicId: string, entry: DailyEntry) => {
+      getDeletedBucket(topicId).delete(entry.id);
+      getEntryBucket(topicId).set(entry.id, entry);
+      if (
+        !metaByTopicRef.current.has(topicId) &&
+        activeTopicRef.current &&
+        activeTopicRef.current.id === topicId
+      ) {
+        seedLocalTopic(activeTopicRef.current);
+      }
+      transportRef.current?.publishEntry(topicId, entry);
+      // Automatically trigger a sync refresh right after uploading so both
+      // sides stay 100% up-to-date without manual refresh.
+      scheduleAutoResync();
+    },
+    [scheduleAutoResync, seedLocalTopic]
+  );
 
-  const sendDeleteEntryToRoom = useCallback((entryId: string) => {
-    deletedIdsRef.current.add(entryId);
-    entriesMapRef.current.delete(entryId);
-    transportRef.current?.publishDeleteEntry(entryId);
-  }, []);
+  const sendDeleteEntryToRoom = useCallback(
+    (topicId: string, entryId: string) => {
+      getDeletedBucket(topicId).add(entryId);
+      getEntryBucket(topicId).delete(entryId);
+      transportRef.current?.publishDeleteEntry(topicId, entryId);
+      scheduleAutoResync();
+    },
+    [scheduleAutoResync]
+  );
 
   const resyncNow = useCallback(() => {
-    transportRef.current?.resyncNow();
+    transportRef.current?.resyncNow(true);
   }, []);
 
   return {

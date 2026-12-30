@@ -158,12 +158,32 @@ export function DailyLifeScreen({
   );
 
   const handleReceiveSyncedTopic = useCallback(
-    (synced: DailyTopicRecord) => {
-      void persistTopicLocally(synced).then((saved) => {
-        setActiveTopicId(saved.id);
+    (
+      synced: DailyTopicRecord,
+      options?: { switchActive?: boolean; notice?: string }
+    ) => {
+      const normalized: DailyTopicRecord = {
+        ...synced,
+        kind: synced.kind ?? kind,
+      };
+      // Synchronously refresh React UI immediately before awaiting IndexedDB
+      setTopics((prev) => {
+        const exists = prev.some((t) => t.id === normalized.id);
+        const next = exists
+          ? prev.map((t) => (t.id === normalized.id ? normalized : t))
+          : [normalized, ...prev];
+        return next.sort((a, b) => b.createdAt - a.createdAt);
       });
+      if (options?.switchActive !== false) {
+        setActiveTopicId(normalized.id);
+      }
+      if (options?.notice) {
+        setStatusMessage(options.notice);
+        window.setTimeout(() => setStatusMessage(''), 2600);
+      }
+      void saveDailyTopic(normalized);
     },
-    [persistTopicLocally]
+    [kind]
   );
 
   const roomSync = useDailyRoomSync({
@@ -272,6 +292,30 @@ export function DailyLifeScreen({
       ? pickRandomDailyPhotoPrompt(activeTopic.promptId)
       : pickRandomDailyPrompt(avoidAudioPrompts, activeTopic.promptId);
 
+    // If the current topic already has photos or comments, preserve it intact
+    // in the 15-day history and create a fresh topic card for the new prompt!
+    if (activeTopic.entries.length > 0) {
+      const now = Date.now();
+      const dateKey = formatDateKey(new Date(now));
+      const freshTopic: DailyTopicRecord = {
+        id: `${kind}-${dateKey}-${now.toString(36)}`,
+        kind,
+        dateKey,
+        promptId: next.id,
+        prompt: next.prompt,
+        category: next.category,
+        createdAt: now,
+        expiresAt: now + DAILY_RETENTION_MS,
+        entries: [],
+      };
+      await persistAndBroadcast(freshTopic);
+      setActiveTopicId(freshTopic.id);
+      showNotice(
+        '已保留原主題照片與留言，並切換到全新題目！'
+      );
+      return;
+    }
+
     const updated: DailyTopicRecord = {
       ...activeTopic,
       kind,
@@ -349,7 +393,7 @@ export function DailyLifeScreen({
 
     await persistTopicLocally(updated);
     if (roomSync.role !== 'off') {
-      roomSync.sendEntryToRoom(newEntry);
+      roomSync.sendEntryToRoom(activeTopic.id, newEntry);
     }
 
     setText('');
@@ -371,7 +415,7 @@ export function DailyLifeScreen({
     };
     await persistTopicLocally(updated);
     if (roomSync.role !== 'off') {
-      roomSync.sendDeleteEntryToRoom(entryId);
+      roomSync.sendDeleteEntryToRoom(activeTopic.id, entryId);
     }
   };
 

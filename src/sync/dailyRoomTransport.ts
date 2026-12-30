@@ -21,8 +21,8 @@ export interface DailyTopicMetaPayload {
 
 export type DailyRoomEvent =
   | { type: 'META'; meta: DailyTopicMetaPayload }
-  | { type: 'UPSERT_ENTRY'; entry: DailyEntry }
-  | { type: 'DELETE_ENTRY'; entryId: string }
+  | { type: 'UPSERT_ENTRY'; topicId: string; entry: DailyEntry }
+  | { type: 'DELETE_ENTRY'; topicId: string; entryId: string }
   | { type: 'SYNC_REQ'; requesterId: string };
 
 export interface DailyRoomCallbacks {
@@ -35,6 +35,10 @@ const MQTT_WSS_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
 ];
+
+function sanitizePathSegment(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+}
 
 export function extractTopicMeta(
   topic: DailyTopicRecord
@@ -55,11 +59,9 @@ export function extractTopicMeta(
  * End-to-End Encrypted (AES-256-GCM) MQTT-over-WSS sync transport for
  * Daily Photo & Daily Life rooms.
  *
- * - Works across 100% of mobile 4G/5G CGNAT networks, iOS Safari, Android Chrome,
- *   and LINE/IG in-app browsers (pure TLS WebSocket, zero WebRTC UDP/NAT failures).
- * - Each photo entry lives on its own retained encrypted sub-topic so concurrent
- *   uploads never overwrite each other and late joiners or camera-returning phones
- *   instantly receive the full room history.
+ * Entries are strictly scoped under `${ns}/t/${topicId}/e/${entryId}` so
+ * switching or rerolling prompts always keeps photos & comments attached to
+ * their own topic.
  */
 export class DailyRoomTransport {
   readonly roomCode: string;
@@ -72,6 +74,7 @@ export class DailyRoomTransport {
   private onlinePeers = new Set<string>();
   private destroyed = false;
   private pendingActions: Array<() => void> = [];
+  private lastSyncReqAt = 0;
 
   constructor(
     roomCode: string,
@@ -121,7 +124,7 @@ export class DailyRoomTransport {
     if (typeof BroadcastChannel === 'undefined') return;
     try {
       this.broadcastChannel = new BroadcastChannel(
-        `beyond-words-daily-v2-${this.roomCode}`
+        `beyond-words-daily-v3-${this.roomCode}`
       );
       this.broadcastChannel.onmessage = (
         event: MessageEvent<{ senderId: string; payload: DailyRoomEvent }>
@@ -164,8 +167,7 @@ export class DailyRoomTransport {
           this.client?.subscribe(`${ns}/#`);
           this.client?.publish(presenceTopic, '1', true);
 
-          // Request current topic + existing photos from any online peer in the room
-          this.requestSyncFromPeers();
+          this.requestSyncFromPeers(true);
 
           const queued = [...this.pendingActions];
           this.pendingActions = [];
@@ -210,11 +212,15 @@ export class DailyRoomTransport {
       return;
     }
 
-    // Deleted entry retained tombstone (empty payload)
-    if (sub.startsWith('e/') && payload === '') {
-      const entryId = sub.slice(2);
-      if (entryId) {
-        this.callbacks.onEvent({ type: 'DELETE_ENTRY', entryId });
+    // Topic-scoped retained tombstone: t/<topicId>/e/<entryId>
+    if (sub.startsWith('t/') && payload === '') {
+      const match = /^t\/([^/]+)\/e\/([^/]+)$/.exec(sub);
+      if (match) {
+        this.callbacks.onEvent({
+          type: 'DELETE_ENTRY',
+          topicId: match[1],
+          entryId: match[2],
+        });
       }
       return;
     }
@@ -225,7 +231,7 @@ export class DailyRoomTransport {
     if (!decrypted || typeof decrypted !== 'object') return;
     const envelope = decrypted as Record<string, unknown>;
 
-    // Ignore our own echoed publishes from the broker
+    // Ignore our own echoed publishes
     if (envelope.__senderId === this.clientId) {
       return;
     }
@@ -233,13 +239,22 @@ export class DailyRoomTransport {
     if (sub === 'meta') {
       const meta = (envelope.data ?? envelope) as DailyTopicMetaPayload;
       this.callbacks.onEvent({ type: 'META', meta });
-    } else if (sub.startsWith('e/')) {
-      const entry = (envelope.data ?? envelope) as DailyEntry;
-      this.callbacks.onEvent({ type: 'UPSERT_ENTRY', entry });
+    } else if (sub.startsWith('t/')) {
+      const match = /^t\/([^/]+)\/e\/([^/]+)$/.exec(sub);
+      if (match) {
+        const topicId =
+          typeof envelope.topicId === 'string' && envelope.topicId
+            ? envelope.topicId
+            : match[1];
+        const entry = (envelope.data ?? envelope) as DailyEntry;
+        this.callbacks.onEvent({ type: 'UPSERT_ENTRY', topicId, entry });
+      }
     } else if (sub === 'del') {
-      const id = envelope.entryId;
-      if (typeof id === 'string' && id) {
-        this.callbacks.onEvent({ type: 'DELETE_ENTRY', entryId: id });
+      const entryId = envelope.entryId;
+      const topicId =
+        typeof envelope.topicId === 'string' ? envelope.topicId : '';
+      if (typeof entryId === 'string' && entryId) {
+        this.callbacks.onEvent({ type: 'DELETE_ENTRY', topicId, entryId });
       }
     } else if (sub === 'req') {
       const requesterId = envelope.requesterId;
@@ -269,7 +284,13 @@ export class DailyRoomTransport {
     }
   }
 
-  requestSyncFromPeers(): void {
+  requestSyncFromPeers(force = false): void {
+    const now = Date.now();
+    if (!force && now - this.lastSyncReqAt < 2500) {
+      return;
+    }
+    this.lastSyncReqAt = now;
+
     this.postLocalBroadcast({ type: 'SYNC_REQ', requesterId: this.clientId });
     this.runWhenReady(() => {
       if (!this.cryptoCtx || !this.client) return;
@@ -305,24 +326,26 @@ export class DailyRoomTransport {
   publishFullTopic(topic: DailyTopicRecord): void {
     this.publishTopicMeta(topic);
     for (const entry of topic.entries) {
-      this.publishEntry(entry);
+      this.publishEntry(topic.id, entry);
     }
   }
 
-  publishEntry(entry: DailyEntry): void {
-    this.postLocalBroadcast({ type: 'UPSERT_ENTRY', entry });
+  publishEntry(topicId: string, entry: DailyEntry): void {
+    this.postLocalBroadcast({ type: 'UPSERT_ENTRY', topicId, entry });
     this.runWhenReady(() => {
       if (!this.cryptoCtx || !this.client) return;
       const ctx = this.cryptoCtx;
-      const safeId = entry.id.replace(/[^a-zA-Z0-9_-]/g, '');
-      if (!safeId) return;
+      const safeTopicId = sanitizePathSegment(topicId);
+      const safeEntryId = sanitizePathSegment(entry.id);
+      if (!safeTopicId || !safeEntryId) return;
       void encryptJsonPayload(ctx, {
         __senderId: this.clientId,
+        topicId,
         data: entry,
       }).then((encrypted) => {
         if (!this.destroyed) {
           this.client?.publish(
-            `${ctx.topicNamespace}/e/${safeId}`,
+            `${ctx.topicNamespace}/t/${safeTopicId}/e/${safeEntryId}`,
             encrypted,
             true
           );
@@ -331,18 +354,22 @@ export class DailyRoomTransport {
     });
   }
 
-  publishDeleteEntry(entryId: string): void {
-    this.postLocalBroadcast({ type: 'DELETE_ENTRY', entryId });
+  publishDeleteEntry(topicId: string, entryId: string): void {
+    this.postLocalBroadcast({ type: 'DELETE_ENTRY', topicId, entryId });
     this.runWhenReady(() => {
       if (!this.cryptoCtx || !this.client) return;
       const ctx = this.cryptoCtx;
-      const safeId = entryId.replace(/[^a-zA-Z0-9_-]/g, '');
-      if (!safeId) return;
-      // Clear retained entry on broker so future joiners never receive it
-      this.client.publish(`${ctx.topicNamespace}/e/${safeId}`, '', true);
-      // Broadcast delete event to currently connected phones
+      const safeTopicId = sanitizePathSegment(topicId);
+      const safeEntryId = sanitizePathSegment(entryId);
+      if (!safeTopicId || !safeEntryId) return;
+      this.client.publish(
+        `${ctx.topicNamespace}/t/${safeTopicId}/e/${safeEntryId}`,
+        '',
+        true
+      );
       void encryptJsonPayload(ctx, {
         __senderId: this.clientId,
+        topicId,
         entryId,
       }).then((encrypted) => {
         if (!this.destroyed) {
@@ -352,7 +379,7 @@ export class DailyRoomTransport {
     });
   }
 
-  resyncNow(): void {
+  resyncNow(force = true): void {
     if (this.destroyed) return;
     if (!this.client) {
       void this.initEncryptedRelay();
@@ -367,7 +394,7 @@ export class DailyRoomTransport {
         '1',
         true
       );
-      this.requestSyncFromPeers();
+      this.requestSyncFromPeers(force);
     }
   }
 

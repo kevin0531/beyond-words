@@ -124,6 +124,7 @@ export class MqttWsClient {
   private queuedPublishes: { topic: string; payload: string; retain: boolean }[] =
     [];
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimeout: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private connectTimeout: ReturnType<typeof setTimeout> | null = null;
 
@@ -184,6 +185,10 @@ export class MqttWsClient {
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.pongTimeout !== null) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = null;
     }
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -339,16 +344,24 @@ export class MqttWsClient {
           }
           this.connected = true;
 
-          // Keepalive ping every 20s
+          // Keepalive ping every 18s with 8s PINGRESP watchdog for stale mobile sockets
           this.pingTimer = setInterval(() => {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
               try {
                 this.ws.send(buildPingReqPacket());
+                if (this.pongTimeout === null) {
+                  this.pongTimeout = setTimeout(() => {
+                    if (!this.destroyed) {
+                      this.closeSocketSilently();
+                      this.scheduleNextBroker('連線無回應，自動重連同步中…');
+                    }
+                  }, 8_000);
+                }
               } catch {
                 // Ignore
               }
             }
-          }, 20_000);
+          }, 18_000);
 
           // Subscribe to all registered filters
           for (const filter of this.subscribedTopics) {
@@ -367,6 +380,12 @@ export class MqttWsClient {
           this.closeSocketSilently();
           this.scheduleNextBroker('伺服器拒絕連線，切換備援中…');
           return;
+        }
+      } else if (packetType === 13) {
+        // PINGRESP — socket is healthy
+        if (this.pongTimeout !== null) {
+          clearTimeout(this.pongTimeout);
+          this.pongTimeout = null;
         }
       } else if (packetType === 3) {
         // PUBLISH
