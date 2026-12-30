@@ -1,16 +1,22 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Calendar,
   Camera,
+  Check,
+  Copy,
   Download,
   FileJson,
   ImagePlus,
   Loader2,
+  QrCode,
   Send,
   Share2,
   Shuffle,
   Trash2,
+  Unplug,
   Upload,
+  Wifi,
   X,
 } from 'lucide-react';
 import {
@@ -30,6 +36,8 @@ import {
   loadActiveDailyTopics,
   saveDailyTopic,
 } from '../engine/dailyStorage';
+import { normalizeRoomCode } from '../sync/transport';
+import { useDailyRoomSync } from '../sync/useDailyRoomSync';
 import {
   DailyEntry,
   DailyTopicKind,
@@ -47,6 +55,7 @@ import { ModalDialog } from './ModalDialog';
 interface DailyLifeScreenProps {
   kind: DailyTopicKind;
   avoidAudioPrompts: boolean;
+  initialRoomCode?: string;
 }
 
 const LAST_AUTHOR_KEY = 'beyond-words:daily-last-author:v1';
@@ -86,6 +95,7 @@ function colorForName(name: string): string {
 export function DailyLifeScreen({
   kind,
   avoidAudioPrompts,
+  initialRoomCode = '',
 }: DailyLifeScreenProps) {
   const isPhotoMode = kind === 'photo';
   const [topics, setTopics] = useState<DailyTopicRecord[]>([]);
@@ -104,6 +114,14 @@ export function DailyLifeScreen({
   const [compressing, setCompressing] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
 
+  // Live Sync Room UI state
+  const [showJoinInput, setShowJoinInput] = useState<boolean>(false);
+  const [joinCodeInput, setJoinCodeInput] = useState<string>(initialRoomCode);
+  const [showQrPanel, setShowQrPanel] = useState<boolean>(true);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const autoJoinedRef = useRef<boolean>(false);
+
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [posterUrl, setPosterUrl] = useState<string>('');
   const [renderingPoster, setRenderingPoster] = useState<boolean>(false);
@@ -113,6 +131,45 @@ export function DailyLifeScreen({
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const importJsonRef = useRef<HTMLInputElement | null>(null);
 
+  const activeTopic = useMemo(
+    () => topics.find((t) => t.id === activeTopicId) ?? topics[0] ?? null,
+    [topics, activeTopicId]
+  );
+
+  const persistTopicLocally = useCallback(
+    async (updated: DailyTopicRecord) => {
+      const normalized: DailyTopicRecord = {
+        ...updated,
+        kind: updated.kind ?? kind,
+      };
+      setTopics((prev) => {
+        const exists = prev.some((t) => t.id === normalized.id);
+        const next = exists
+          ? prev.map((t) => (t.id === normalized.id ? normalized : t))
+          : [normalized, ...prev];
+        return next.sort((a, b) => b.createdAt - a.createdAt);
+      });
+      await saveDailyTopic(normalized);
+      return normalized;
+    },
+    [kind]
+  );
+
+  const handleReceiveSyncedTopic = useCallback(
+    (synced: DailyTopicRecord) => {
+      void persistTopicLocally(synced).then((saved) => {
+        setActiveTopicId(saved.id);
+      });
+    },
+    [persistTopicLocally]
+  );
+
+  const roomSync = useDailyRoomSync({
+    activeTopic,
+    onReceiveSyncedTopic: handleReceiveSyncedTopic,
+  });
+
+  // Load topics for this kind from IndexedDB
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -145,10 +202,34 @@ export function DailyLifeScreen({
     };
   }, [kind]);
 
-  const activeTopic = useMemo(
-    () => topics.find((t) => t.id === activeTopicId) ?? topics[0] ?? null,
-    [topics, activeTopicId]
-  );
+  // Auto-join when opened via ?dailyRoom=XXXXXX QR invite link
+  useEffect(() => {
+    if (
+      !loading &&
+      initialRoomCode &&
+      !autoJoinedRef.current &&
+      roomSync.role === 'off'
+    ) {
+      autoJoinedRef.current = true;
+      roomSync.joinRoom(initialRoomCode);
+    }
+  }, [loading, initialRoomCode, roomSync]);
+
+  // Generate QR Code whenever Host opens a sync room
+  useEffect(() => {
+    if (roomSync.role !== 'host' || !roomSync.roomCode) {
+      setQrDataUrl('');
+      return;
+    }
+    const url = `${window.location.origin}${window.location.pathname}?dailyRoom=${roomSync.roomCode}&kind=${kind}`;
+    void QRCode.toDataURL(url, {
+      width: 200,
+      margin: 2,
+      color: { dark: '#141923', light: '#F6F2EB' },
+    })
+      .then(setQrDataUrl)
+      .catch(() => setQrDataUrl(''));
+  }, [roomSync.role, roomSync.roomCode, kind]);
 
   const recentAuthors = useMemo(() => {
     if (!activeTopic) return [];
@@ -168,16 +249,18 @@ export function DailyLifeScreen({
     window.setTimeout(() => setStatusMessage(''), 2600);
   };
 
-  const persistTopicUpdate = async (updated: DailyTopicRecord) => {
-    const normalized: DailyTopicRecord = { ...updated, kind };
-    setTopics((prev) => {
-      const exists = prev.some((t) => t.id === normalized.id);
-      const next = exists
-        ? prev.map((t) => (t.id === normalized.id ? normalized : t))
-        : [normalized, ...prev];
-      return next.sort((a, b) => b.createdAt - a.createdAt);
-    });
-    await saveDailyTopic(normalized);
+  const persistAndBroadcast = async (updated: DailyTopicRecord) => {
+    const saved = await persistTopicLocally(updated);
+    if (roomSync.role === 'host') {
+      roomSync.pushTopicUpdate(saved);
+    }
+  };
+
+  const handleSelectTopic = (topic: DailyTopicRecord) => {
+    setActiveTopicId(topic.id);
+    if (roomSync.role === 'host') {
+      roomSync.pushTopicUpdate(topic);
+    }
   };
 
   const handleRerollPrompt = async () => {
@@ -193,7 +276,7 @@ export function DailyLifeScreen({
       prompt: next.prompt,
       category: next.category,
     };
-    await persistTopicUpdate(updated);
+    await persistAndBroadcast(updated);
     showNotice(
       isPhotoMode ? '已換上新的身邊隨手拍主題' : '已為今天換上新的生活隨機主題'
     );
@@ -217,8 +300,8 @@ export function DailyLifeScreen({
       const nextPhotos: string[] = [];
       for (const file of files.slice(0, remaining)) {
         const compressed = await compressImageFile(file, {
-          maxDimension: 960,
-          quality: 0.78,
+          maxDimension: 860,
+          quality: 0.72,
         });
         nextPhotos.push(compressed);
       }
@@ -259,13 +342,22 @@ export function DailyLifeScreen({
       kind,
       entries: [...activeTopic.entries, newEntry],
     };
-    await persistTopicUpdate(updated);
+
+    await persistTopicLocally(updated);
+    if (roomSync.role === 'host') {
+      roomSync.pushTopicUpdate(updated);
+    } else if (roomSync.role === 'guest') {
+      roomSync.sendEntryToRoom(newEntry);
+    }
+
     setText('');
     setPhotos([]);
     showNotice(
-      isPhotoMode
-        ? `已發布到今天的隨手拍（離線保存 ${DAILY_RETENTION_DAYS} 天）`
-        : `已記錄到今天的生活主題（離線保存 ${DAILY_RETENTION_DAYS} 天）`
+      roomSync.role !== 'off'
+        ? '已發布並即時同步給房間內所有手機！'
+        : isPhotoMode
+          ? `已發布到今天的隨手拍（離線保存 ${DAILY_RETENTION_DAYS} 天）`
+          : `已記錄到今天的生活主題（離線保存 ${DAILY_RETENTION_DAYS} 天）`
     );
   };
 
@@ -275,7 +367,12 @@ export function DailyLifeScreen({
       ...activeTopic,
       entries: activeTopic.entries.filter((e) => e.id !== entryId),
     };
-    await persistTopicUpdate(updated);
+    await persistTopicLocally(updated);
+    if (roomSync.role === 'host') {
+      roomSync.pushTopicUpdate(updated);
+    } else if (roomSync.role === 'guest') {
+      roomSync.sendDeleteEntryToRoom(entryId);
+    }
   };
 
   const handleCreateNewTopicCard = async () => {
@@ -295,7 +392,7 @@ export function DailyLifeScreen({
       expiresAt: now + DAILY_RETENTION_MS,
       entries: [],
     };
-    await persistTopicUpdate(fresh);
+    await persistAndBroadcast(fresh);
     setActiveTopicId(fresh.id);
     showNotice(
       isPhotoMode ? '已開啟一個新的每日拍照主題' : '已開啟一個新的每日生活主題'
@@ -310,11 +407,25 @@ export function DailyLifeScreen({
       await saveDailyTopic(fresh);
       setTopics([fresh]);
       setActiveTopicId(fresh.id);
+      if (roomSync.role === 'host') roomSync.pushTopicUpdate(fresh);
     } else {
       setTopics(remaining);
       if (activeTopicId === id) {
         setActiveTopicId(remaining[0].id);
+        if (roomSync.role === 'host') roomSync.pushTopicUpdate(remaining[0]);
       }
+    }
+  };
+
+  const handleCopyInviteLink = async () => {
+    if (!roomSync.roomCode) return;
+    const url = `${window.location.origin}${window.location.pathname}?dailyRoom=${roomSync.roomCode}&kind=${kind}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      // Ignore
     }
   };
 
@@ -405,7 +516,7 @@ export function DailyLifeScreen({
           entries: mergedEntries,
           expiresAt: Math.max(existing.expiresAt, now + DAILY_RETENTION_MS),
         };
-        await persistTopicUpdate(mergedTopic);
+        await persistAndBroadcast(mergedTopic);
         setActiveTopicId(mergedTopic.id);
         showNotice('已合併朋友的照片與留言到此主題！');
       } else {
@@ -414,7 +525,7 @@ export function DailyLifeScreen({
           kind,
           expiresAt: Math.max(imported.expiresAt ?? 0, now + DAILY_RETENTION_MS),
         };
-        await persistTopicUpdate(savedCopy);
+        await persistAndBroadcast(savedCopy);
         setActiveTopicId(savedCopy.id);
         showNotice(`已匯入朋友的主題紀錄（保存 ${DAILY_RETENTION_DAYS} 天）`);
       }
@@ -433,8 +544,172 @@ export function DailyLifeScreen({
         className="hidden"
       />
 
+      {/* Live Multi-Phone Sync Room Bar (Zero-Backend WebRTC P2P) */}
+      <section
+        aria-label="多機即時同步房"
+        className="rounded-2xl bg-[#1D2432]/90 border border-white/10 p-3.5 space-y-3"
+      >
+        {roomSync.role === 'off' ? (
+          <>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                <Wifi className="w-4 h-4 text-[#D8B46C] shrink-0" />
+                <span className="text-xs text-[#EDEAE3]">
+                  多支手機即時同步看彼此照片
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowJoinInput(false);
+                    setShowQrPanel(true);
+                    roomSync.openRoom();
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-[#D8B46C] hover:bg-[#e1c07d] text-[#141923] transition-colors cursor-pointer"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  開同步房
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowJoinInput((v) => !v)}
+                  className="px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white/[0.08] hover:bg-white/14 text-[#EDEAE3] transition-colors cursor-pointer"
+                >
+                  輸房號加入
+                </button>
+              </div>
+            </div>
+
+            {showJoinInput && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = normalizeRoomCode(joinCodeInput);
+                  if (clean.length >= 4) {
+                    roomSync.joinRoom(clean);
+                    setShowJoinInput(false);
+                  }
+                }}
+                className="flex items-center gap-2 pt-1"
+              >
+                <input
+                  type="text"
+                  value={joinCodeInput}
+                  maxLength={6}
+                  onChange={(e) =>
+                    setJoinCodeInput(normalizeRoomCode(e.target.value))
+                  }
+                  placeholder="輸入 6 碼房號"
+                  className="flex-1 rounded-xl bg-[#141923] border border-white/15 focus:border-[#D8B46C] focus:outline-none px-3 py-2 text-xs tracking-[0.2em] uppercase text-[#EDEAE3]"
+                />
+                <button
+                  type="submit"
+                  disabled={normalizeRoomCode(joinCodeInput).length < 4}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#7FB3A8] disabled:opacity-40 text-[#141923] cursor-pointer"
+                >
+                  加入
+                </button>
+              </form>
+            )}
+          </>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    roomSync.syncStatus === 'connected'
+                      ? 'bg-[#7FB3A8]'
+                      : roomSync.syncStatus === 'error' ||
+                          roomSync.syncStatus === 'disconnected'
+                        ? 'bg-[#C88A78]'
+                        : 'bg-[#D8B46C]'
+                  }`}
+                />
+                <span className="text-xs font-medium text-[#EDEAE3]">
+                  同步房{' '}
+                  <strong className="tracking-[0.16em] text-[#D8B46C]">
+                    {roomSync.roomCode}
+                  </strong>
+                </span>
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-[#9DA6B8] tabular-nums">
+                  {roomSync.peerCount} 台在線
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {roomSync.role === 'host' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowQrPanel((v) => !v)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/15 text-[#EDEAE3] cursor-pointer"
+                  >
+                    {showQrPanel ? '收合 QR' : '顯示 QR'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={roomSync.leaveRoom}
+                  title="結束即時同步（已收到的照片會保留於手機 15 天）"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] bg-white/[0.06] hover:bg-[#C88A78]/20 text-[#9DA6B8] hover:text-[#EDEAE3] cursor-pointer"
+                >
+                  <Unplug className="w-3 h-3" />
+                  離開
+                </button>
+              </div>
+            </div>
+
+            {roomSync.syncDetail && (
+              <p className="text-[11px] text-[#9DA6B8]">
+                {roomSync.syncDetail}
+              </p>
+            )}
+
+            {roomSync.role === 'host' && showQrPanel && qrDataUrl && (
+              <div className="flex items-center gap-3.5 bg-[#141923]/85 rounded-2xl p-3 border border-white/10">
+                <img
+                  src={qrDataUrl}
+                  alt={`同步房 ${roomSync.roomCode} QR Code`}
+                  className="w-24 h-24 rounded-xl shrink-0"
+                />
+                <div className="space-y-2 min-w-0">
+                  <p className="text-xs text-[#EDEAE3] leading-relaxed">
+                    其他手機掃碼或輸入房號{' '}
+                    <span className="font-semibold text-[#D8B46C]">
+                      {roomSync.roomCode}
+                    </span>{' '}
+                    即可即時互看照片與留言。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleCopyInviteLink}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium bg-white/10 hover:bg-white/15 text-[#EDEAE3] cursor-pointer"
+                  >
+                    {copiedLink ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#7FB3A8]" />
+                        已複製邀請連結
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        複製同步連結
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* 15-Day Offline History Strip */}
-      <section aria-label={`近 ${DAILY_RETENTION_DAYS} 天主題紀錄`} className="space-y-2">
+      <section
+        aria-label={`近 ${DAILY_RETENTION_DAYS} 天主題紀錄`}
+        className="space-y-2"
+      >
         <div className="flex items-center justify-between text-xs text-[#9DA6B8] gap-2">
           <span className="inline-flex items-center gap-1.5">
             <Calendar className="w-3.5 h-3.5" />
@@ -468,7 +743,7 @@ export function DailyLifeScreen({
               <button
                 key={topic.id}
                 type="button"
-                onClick={() => setActiveTopicId(topic.id)}
+                onClick={() => handleSelectTopic(topic)}
                 className={`shrink-0 text-left px-3 py-2 rounded-2xl border transition-all cursor-pointer min-w-[126px] ${
                   isActive
                     ? 'bg-[#F6F2EB] text-[#141923] border-transparent shadow-sm'
@@ -545,14 +820,16 @@ export function DailyLifeScreen({
 
             <div className="flex items-center justify-between gap-2 pt-2 border-t border-black/10 flex-wrap">
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleRerollPrompt}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-black/[0.06] hover:bg-black/10 text-[#1E232E] transition-colors cursor-pointer"
-                >
-                  <Shuffle className="w-3.5 h-3.5" />
-                  隨機換題
-                </button>
+                {roomSync.role !== 'guest' && (
+                  <button
+                    type="button"
+                    onClick={handleRerollPrompt}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-black/[0.06] hover:bg-black/10 text-[#1E232E] transition-colors cursor-pointer"
+                  >
+                    <Shuffle className="w-3.5 h-3.5" />
+                    隨機換題
+                  </button>
+                )}
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -564,7 +841,7 @@ export function DailyLifeScreen({
                   <Download className="w-3.5 h-3.5" />
                   匯出主題
                 </button>
-                {topics.length > 1 && (
+                {topics.length > 1 && roomSync.role !== 'guest' && (
                   <button
                     type="button"
                     aria-label="刪除此主題"

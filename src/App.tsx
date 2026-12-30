@@ -5,16 +5,32 @@ import { SummaryScreen } from './components/SummaryScreen';
 import { TableScreen } from './components/TableScreen';
 import { normalizeRoomCode } from './sync/transport';
 import { useGameSession } from './sync/useGameSession';
+import { DailyTopicKind } from './types/game';
 
 export default function App() {
   const session = useGameSession();
 
-  const initialJoinCode = useMemo(() => {
-    if (typeof window === 'undefined') return '';
-    const params = new URLSearchParams(window.location.search);
-    const raw = params.get('room');
-    return raw ? normalizeRoomCode(raw) : '';
-  }, []);
+  const { initialJoinCode, initialDailyRoomCode, initialDailyKind } =
+    useMemo(() => {
+      if (typeof window === 'undefined') {
+        return {
+          initialJoinCode: '',
+          initialDailyRoomCode: '',
+          initialDailyKind: 'photo' as DailyTopicKind,
+        };
+      }
+      const params = new URLSearchParams(window.location.search);
+      const rawRoom = params.get('room');
+      const rawDaily = params.get('dailyRoom');
+      const rawKind = params.get('kind');
+      return {
+        initialJoinCode: rawRoom ? normalizeRoomCode(rawRoom) : '',
+        initialDailyRoomCode: rawDaily ? normalizeRoomCode(rawDaily) : '',
+        initialDailyKind: (rawKind === 'life'
+          ? 'life'
+          : 'photo') as DailyTopicKind,
+      };
+    }, []);
 
   if (session.state.phase === 'ritual') {
     return (
@@ -60,6 +76,8 @@ export default function App() {
       syncDetail={session.syncDetail}
       savedSession={session.savedSession}
       initialJoinCode={initialJoinCode}
+      initialDailyRoomCode={initialDailyRoomCode}
+      initialDailyKind={initialDailyKind}
       onStartLocal={session.startLocalGame}
       onResumeLocal={session.resumeLocalGame}
       onDiscardSaved={session.discardSavedSession}

@@ -3,6 +3,8 @@ import { DAILY_PHOTO_PROMPTS } from '../data/dailyPhotoPrompts';
 import { BUILTIN_DECK, getCardsByTier } from '../data/deck';
 import { DAILY_RETENTION_DAYS } from './dailyStorage';
 import {
+  mergeDailyEntries,
+  sanitizeDailyEntry,
   sanitizeGuestAction,
   sanitizeImportedDailyTopic,
 } from '../utils/sanitize';
@@ -419,5 +421,25 @@ describe('security sanitization', () => {
     expect(imported?.entries[0].photos).toEqual([
       'data:image/png;base64,iVBORw0KGgo=',
     ]);
+  });
+
+  it('sanitizes incoming Daily Room WebRTC entries and merges without duplicates', () => {
+    const clean = sanitizeDailyEntry({
+      id: 'entry-1',
+      authorName: '阿凱',
+      authorColor: '#D8B46C',
+      text: '手邊的馬克杯',
+      photos: [
+        'https://evil.example/pixel.png',
+        'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+      ],
+      createdAt: 5000,
+    });
+
+    expect(clean).not.toBeNull();
+    expect(clean?.photos).toEqual(['data:image/jpeg;base64,/9j/4AAQSkZJRg==']);
+
+    const merged = mergeDailyEntries([clean!], [clean!]);
+    expect(merged).toHaveLength(1);
   });
 });

@@ -15,7 +15,7 @@ import {
   Users,
   Wifi,
 } from 'lucide-react';
-import { GameSettings, GameState } from '../types/game';
+import { DailyTopicKind, GameSettings, GameState } from '../types/game';
 import {
   normalizeRoomCode,
   SessionMode,
@@ -32,6 +32,8 @@ interface LobbyScreenProps {
   syncDetail: string;
   savedSession: GameState | null;
   initialJoinCode: string;
+  initialDailyRoomCode: string;
+  initialDailyKind: DailyTopicKind;
   onStartLocal: (names: string[], settings: Partial<GameSettings>) => void;
   onResumeLocal: () => void;
   onDiscardSaved: () => void;
@@ -56,6 +58,8 @@ export function LobbyScreen({
   syncDetail,
   savedSession,
   initialJoinCode,
+  initialDailyRoomCode,
+  initialDailyKind,
   onStartLocal,
   onResumeLocal,
   onDiscardSaved,
@@ -65,9 +69,15 @@ export function LobbyScreen({
   onLeaveRoom,
   onUpdateSettings,
 }: LobbyScreenProps) {
-  // Default homepage is Daily Photo mode unless joining via room invite link
+  // Default homepage is Daily Photo mode unless joining via room or dailyRoom invite link
   const [activeTab, setActiveTab] = useState<'photo' | 'daily' | 'local' | 'room'>(
-    () => (initialJoinCode || mode !== 'local' ? 'room' : 'photo')
+    () => {
+      if (initialJoinCode || mode !== 'local') return 'room';
+      if (initialDailyRoomCode) {
+        return initialDailyKind === 'life' ? 'daily' : 'photo';
+      }
+      return 'photo';
+    }
   );
   const [roomSubTab, setRoomSubTab] = useState<'create' | 'join'>(() =>
     initialJoinCode ? 'join' : 'create'
@@ -284,6 +294,9 @@ export function LobbyScreen({
           <DailyLifeScreen
             kind="life"
             avoidAudioPrompts={state.settings.avoidAudioPrompts}
+            initialRoomCode={
+              initialDailyKind === 'life' ? initialDailyRoomCode : ''
+            }
           />
         )}
 
@@ -292,6 +305,9 @@ export function LobbyScreen({
           <DailyLifeScreen
             kind="photo"
             avoidAudioPrompts={state.settings.avoidAudioPrompts}
+            initialRoomCode={
+              initialDailyKind === 'photo' ? initialDailyRoomCode : ''
+            }
           />
         )}
 

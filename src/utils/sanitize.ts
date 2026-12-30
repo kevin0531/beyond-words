@@ -201,3 +201,48 @@ export function sanitizeImportedDailyTopic(
     entries,
   };
 }
+
+/**
+ * Validates and sanitizes a single DailyEntry arriving over WebRTC from a peer.
+ */
+export function sanitizeDailyEntry(raw: unknown): DailyEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const text = sanitizeText(obj.text, 500);
+  const photos = sanitizePhotoList(obj.photos);
+  if (!text && photos.length === 0) return null;
+
+  const now = Date.now();
+  return {
+    id:
+      sanitizeText(obj.id, 64) ||
+      `entry-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+    authorName: sanitizeText(obj.authorName, 20) || '旅人',
+    authorColor: sanitizeColor(obj.authorColor),
+    text,
+    photos,
+    createdAt:
+      typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+        ? obj.createdAt
+        : now,
+  };
+}
+
+/**
+ * Merges two DailyEntry arrays deduplicated by id and ordered chronologically.
+ */
+export function mergeDailyEntries(
+  base: DailyEntry[],
+  incoming: DailyEntry[]
+): DailyEntry[] {
+  const byId = new Map<string, DailyEntry>();
+  for (const e of base) {
+    byId.set(e.id, e);
+  }
+  for (const e of incoming) {
+    if (!byId.has(e.id)) {
+      byId.set(e.id, e);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
+}
