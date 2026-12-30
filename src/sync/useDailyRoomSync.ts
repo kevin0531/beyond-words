@@ -6,15 +6,29 @@ import {
   sanitizeDailyEntry,
   sanitizeText,
 } from '../utils/sanitize';
+import { computePasswordVerifier } from './crypto';
 import {
+  DailyRoomAnnouncement,
   DailyRoomEvent,
   DailyRoomTransport,
   DailyTopicMetaPayload,
   extractTopicMeta,
+  RoomLockInfo,
 } from './dailyRoomTransport';
 import { generateRoomCode, normalizeRoomCode, SyncStatus } from './transport';
 
 export type DailyRoomRole = 'off' | 'host' | 'guest';
+
+export interface OpenDailyRoomOptions {
+  hostName: string;
+  password?: string;
+  isPublic?: boolean;
+}
+
+export interface PasswordPromptState {
+  roomCode: string;
+  lock: RoomLockInfo;
+}
 
 function createClientId(): string {
   return `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -31,11 +45,20 @@ interface UseDailyRoomSyncOptions {
 export interface UseDailyRoomSyncResult {
   role: DailyRoomRole;
   roomCode: string | null;
+  hasPassword: boolean;
+  isPublicRoom: boolean;
   syncStatus: SyncStatus;
   syncDetail: string;
   peerCount: number;
-  openRoom: () => void;
-  joinRoom: (code: string) => void;
+  passwordPrompt: PasswordPromptState | null;
+  openRoom: (options?: OpenDailyRoomOptions) => void;
+  joinRoom: (code: string, password?: string) => void;
+  verifyAndJoinWithPassword: (
+    code: string,
+    password: string,
+    expectedPassCheck?: string
+  ) => Promise<boolean>;
+  dismissPasswordPrompt: () => void;
   resyncNow: () => void;
   leaveRoom: () => void;
   pushTopicUpdate: (topic: DailyTopicRecord) => void;
@@ -78,13 +101,18 @@ export function useDailyRoomSync({
 }: UseDailyRoomSyncOptions): UseDailyRoomSyncResult {
   const [role, setRole] = useState<DailyRoomRole>('off');
   const [roomCode, setRoomCode] = useState<string | null>(null);
+  const [hasPassword, setHasPassword] = useState<boolean>(false);
+  const [isPublicRoom, setIsPublicRoom] = useState<boolean>(true);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [syncDetail, setSyncDetail] = useState<string>('');
   const [peerCount, setPeerCount] = useState<number>(1);
+  const [passwordPrompt, setPasswordPrompt] =
+    useState<PasswordPromptState | null>(null);
 
   const clientIdRef = useRef<string>(createClientId());
   const transportRef = useRef<DailyRoomTransport | null>(null);
   const roleRef = useRef<DailyRoomRole>('off');
+  const roomCodeRef = useRef<string | null>(null);
   const activeTopicRef = useRef<DailyTopicRecord | null>(activeTopic);
   const currentRoomTopicIdRef = useRef<string | null>(null);
   const metaByTopicRef = useRef<Map<string, DailyTopicMetaPayload>>(new Map());
@@ -166,8 +194,38 @@ export function useDailyRoomSync({
     }, 450);
   }, []);
 
+  const destroyTransport = useCallback(() => {
+    if (postUploadResyncTimerRef.current !== null) {
+      window.clearTimeout(postUploadResyncTimerRef.current);
+      postUploadResyncTimerRef.current = null;
+    }
+    transportRef.current?.destroy();
+    transportRef.current = null;
+    currentRoomTopicIdRef.current = null;
+    metaByTopicRef.current.clear();
+    entriesByTopicRef.current.clear();
+    deletedByTopicRef.current.clear();
+    setRole('off');
+    roleRef.current = 'off';
+    setRoomCode(null);
+    roomCodeRef.current = null;
+    setHasPassword(false);
+    setSyncStatus('idle');
+    setSyncDetail('');
+    setPeerCount(1);
+  }, []);
+
   const handleRoomEvent = useCallback(
     (event: DailyRoomEvent) => {
+      if (event.type === 'PASSWORD_REQUIRED') {
+        const lockedCode = roomCodeRef.current;
+        if (!lockedCode) return;
+        // Disconnect unauthorized connection and prompt user for room password
+        destroyTransport();
+        setPasswordPrompt({ roomCode: lockedCode, lock: event.lock });
+        return;
+      }
+
       if (event.type === 'META') {
         const cleanMeta = sanitizeMeta(event.meta);
         if (!cleanMeta) return;
@@ -217,7 +275,6 @@ export function useDailyRoomSync({
               : undefined,
           });
         }
-        // After receiving a brand-new remote upload, ensure our socket & state stay fresh
         if (isBrandNew) {
           scheduleAutoResync();
         }
@@ -258,27 +315,8 @@ export function useDailyRoomSync({
         }
       }
     },
-    [buildTopicRecord, scheduleAutoResync]
+    [buildTopicRecord, destroyTransport, scheduleAutoResync]
   );
-
-  const destroyTransport = useCallback(() => {
-    if (postUploadResyncTimerRef.current !== null) {
-      window.clearTimeout(postUploadResyncTimerRef.current);
-      postUploadResyncTimerRef.current = null;
-    }
-    transportRef.current?.destroy();
-    transportRef.current = null;
-    currentRoomTopicIdRef.current = null;
-    metaByTopicRef.current.clear();
-    entriesByTopicRef.current.clear();
-    deletedByTopicRef.current.clear();
-    setRole('off');
-    roleRef.current = 'off';
-    setRoomCode(null);
-    setSyncStatus('idle');
-    setSyncDetail('');
-    setPeerCount(1);
-  }, []);
 
   const seedLocalTopic = useCallback((topic: DailyTopicRecord) => {
     const meta = extractTopicMeta(topic);
@@ -293,11 +331,20 @@ export function useDailyRoomSync({
   }, []);
 
   const startTransport = useCallback(
-    (nextRole: 'host' | 'guest', code: string) => {
+    (
+      nextRole: 'host' | 'guest',
+      code: string,
+      password: string,
+      announcement: DailyRoomAnnouncement | null
+    ) => {
       destroyTransport();
+      setPasswordPrompt(null);
       setRole(nextRole);
       roleRef.current = nextRole;
       setRoomCode(code);
+      roomCodeRef.current = code;
+      setHasPassword(Boolean(password.trim()));
+      setIsPublicRoom(announcement?.isPublic ?? true);
       setPeerCount(1);
 
       const current = activeTopicRef.current;
@@ -305,16 +352,23 @@ export function useDailyRoomSync({
         seedLocalTopic(current);
       }
 
-      const transport = new DailyRoomTransport(code, clientIdRef.current, {
-        onStatusChange: (status, detail) => {
-          setSyncStatus(status);
-          setSyncDetail(detail ?? '');
-        },
-        onPeerCountChange: (count) => {
-          setPeerCount(Math.max(1, count));
-        },
-        onEvent: handleRoomEvent,
-      });
+      const transport = new DailyRoomTransport(
+        nextRole,
+        code,
+        clientIdRef.current,
+        password,
+        announcement,
+        {
+          onStatusChange: (status, detail) => {
+            setSyncStatus(status);
+            setSyncDetail(detail ?? '');
+          },
+          onPeerCountChange: (count) => {
+            setPeerCount(Math.max(1, count));
+          },
+          onEvent: handleRoomEvent,
+        }
+      );
 
       transportRef.current = transport;
 
@@ -325,26 +379,65 @@ export function useDailyRoomSync({
     [destroyTransport, handleRoomEvent, seedLocalTopic]
   );
 
-  const openRoom = useCallback(() => {
-    const code = generateRoomCode();
-    startTransport('host', code);
-  }, [startTransport]);
-
-  const joinRoom = useCallback(
-    (inputCode: string) => {
-      const code = normalizeRoomCode(inputCode);
-      if (code.length < 4) return;
-      startTransport('guest', code);
+  const openRoom = useCallback(
+    (options?: OpenDailyRoomOptions) => {
+      const code = generateRoomCode();
+      const password = (options?.password ?? '').trim();
+      const isPublic = options?.isPublic ?? true;
+      const current = activeTopicRef.current;
+      const announcement: DailyRoomAnnouncement = {
+        isPublic,
+        hostName: sanitizeText(options?.hostName, 16) || '房主',
+        kind: current?.kind ?? 'photo',
+        category: current?.category ?? '每日主題',
+        hasPassword: Boolean(password),
+      };
+      startTransport('host', code, password, announcement);
     },
     [startTransport]
   );
+
+  const joinRoom = useCallback(
+    (inputCode: string, password = '') => {
+      const code = normalizeRoomCode(inputCode);
+      if (code.length < 4) return;
+      startTransport('guest', code, password, null);
+    },
+    [startTransport]
+  );
+
+  const verifyAndJoinWithPassword = useCallback(
+    async (
+      inputCode: string,
+      password: string,
+      expectedPassCheck?: string
+    ): Promise<boolean> => {
+      const code = normalizeRoomCode(inputCode);
+      const cleanPass = password.trim();
+      if (code.length < 4 || !cleanPass) return false;
+
+      if (expectedPassCheck) {
+        const computed = await computePasswordVerifier(code, cleanPass);
+        if (computed !== expectedPassCheck) {
+          return false;
+        }
+      }
+
+      startTransport('guest', code, cleanPass, null);
+      return true;
+    },
+    [startTransport]
+  );
+
+  const dismissPasswordPrompt = useCallback(() => {
+    setPasswordPrompt(null);
+  }, []);
 
   const pushTopicUpdate = useCallback(
     (topic: DailyTopicRecord) => {
       activeTopicRef.current = topic;
       seedLocalTopic(topic);
-      // Broadcast full topic (meta + its own scoped entries) so switching or
-      // rerolling keeps each topic's photos & comments strictly together!
+      transportRef.current?.updateAnnouncementCategory(topic.category);
       transportRef.current?.publishFullTopic(topic);
       scheduleAutoResync();
     },
@@ -363,8 +456,6 @@ export function useDailyRoomSync({
         seedLocalTopic(activeTopicRef.current);
       }
       transportRef.current?.publishEntry(topicId, entry);
-      // Automatically trigger a sync refresh right after uploading so both
-      // sides stay 100% up-to-date without manual refresh.
       scheduleAutoResync();
     },
     [scheduleAutoResync, seedLocalTopic]
@@ -387,11 +478,16 @@ export function useDailyRoomSync({
   return {
     role,
     roomCode,
+    hasPassword,
+    isPublicRoom,
     syncStatus,
     syncDetail,
     peerCount,
+    passwordPrompt,
     openRoom,
     joinRoom,
+    verifyAndJoinWithPassword,
+    dismissPasswordPrompt,
     resyncNow,
     leaveRoom: destroyTransport,
     pushTopicUpdate,

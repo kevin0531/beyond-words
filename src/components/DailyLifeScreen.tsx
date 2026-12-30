@@ -9,6 +9,8 @@ import {
   FileJson,
   ImagePlus,
   Loader2,
+  Lock,
+  LockOpen,
   QrCode,
   RefreshCw,
   Send,
@@ -17,6 +19,7 @@ import {
   Trash2,
   Unplug,
   Upload,
+  Users,
   Wifi,
   X,
 } from 'lucide-react';
@@ -38,6 +41,10 @@ import {
   saveDailyTopic,
 } from '../engine/dailyStorage';
 import { getCanonicalAppUrl } from '../sync/chunking';
+import {
+  DailyRoomDirectoryClient,
+  ListedDailyRoom,
+} from '../sync/roomDirectory';
 import { normalizeRoomCode } from '../sync/transport';
 import { useDailyRoomSync } from '../sync/useDailyRoomSync';
 import {
@@ -116,13 +123,33 @@ export function DailyLifeScreen({
   const [compressing, setCompressing] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
 
-  // Live Sync Room UI state
+  // Live Sync Room & Directory UI state
   const [showJoinInput, setShowJoinInput] = useState<boolean>(false);
   const [joinCodeInput, setJoinCodeInput] = useState<string>(initialRoomCode);
   const [showQrPanel, setShowQrPanel] = useState<boolean>(true);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
   const autoJoinedRef = useRef<boolean>(false);
+
+  // Live room directory (online public rooms)
+  const [listedRooms, setListedRooms] = useState<ListedDailyRoom[]>([]);
+  const directoryRef = useRef<DailyRoomDirectoryClient | null>(null);
+
+  // Create Room modal (optional password + public listing toggle)
+  const [createRoomOpen, setCreateRoomOpen] = useState<boolean>(false);
+  const [createHostName, setCreateHostName] = useState<string>('');
+  const [createIsPublic, setCreateIsPublic] = useState<boolean>(true);
+  const [createUsePassword, setCreateUsePassword] = useState<boolean>(false);
+  const [createPassword, setCreatePassword] = useState<string>('');
+
+  // Join Locked Room password modal
+  const [pendingLockedRoom, setPendingLockedRoom] = useState<{
+    roomCode: string;
+    hostName?: string;
+    passCheck?: string;
+  } | null>(null);
+  const [passwordInput, setPasswordInput] = useState<string>('');
+  const [passwordError, setPasswordError] = useState<string>('');
 
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [posterUrl, setPosterUrl] = useState<string>('');
@@ -253,6 +280,107 @@ export function DailyLifeScreen({
       .then(setQrDataUrl)
       .catch(() => setQrDataUrl(''));
   }, [roomSync.role, roomSync.roomCode, kind]);
+
+  // Subscribe to Live Room Directory whenever not currently in a room
+  useEffect(() => {
+    if (roomSync.role !== 'off') {
+      directoryRef.current?.destroy();
+      directoryRef.current = null;
+      return;
+    }
+    const dir = new DailyRoomDirectoryClient((rooms) => {
+      setListedRooms(rooms);
+    });
+    directoryRef.current = dir;
+    return () => {
+      dir.destroy();
+      directoryRef.current = null;
+    };
+  }, [roomSync.role]);
+
+  // Surface password modal automatically if joining via code/QR hits a locked room
+  useEffect(() => {
+    if (roomSync.passwordPrompt) {
+      setPendingLockedRoom({
+        roomCode: roomSync.passwordPrompt.roomCode,
+        hostName: roomSync.passwordPrompt.lock.hostName,
+        passCheck: roomSync.passwordPrompt.lock.passCheck,
+      });
+      setPasswordInput('');
+      setPasswordError('');
+    }
+  }, [roomSync.passwordPrompt]);
+
+  const matchingListedRooms = useMemo(
+    () => listedRooms.filter((r) => r.kind === kind),
+    [listedRooms, kind]
+  );
+
+  const handleOpenCreateRoomModal = () => {
+    setCreateHostName(authorName.trim() || '房主');
+    setCreateIsPublic(true);
+    setCreateUsePassword(false);
+    setCreatePassword('');
+    setCreateRoomOpen(true);
+  };
+
+  const handleConfirmCreateRoom = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanHost = createHostName.trim() || '房主';
+    const cleanPass = createUsePassword ? createPassword.trim() : '';
+    if (createUsePassword && !cleanPass) return;
+
+    if (!authorName.trim()) {
+      setAuthorName(cleanHost);
+      try {
+        localStorage.setItem(LAST_AUTHOR_KEY, cleanHost);
+      } catch {
+        // Ignore
+      }
+    }
+
+    setCreateRoomOpen(false);
+    setShowJoinInput(false);
+    setShowQrPanel(true);
+    roomSync.openRoom({
+      hostName: cleanHost,
+      password: cleanPass,
+      isPublic: createIsPublic,
+    });
+  };
+
+  const handleTapListedRoom = (room: ListedDailyRoom) => {
+    if (room.hasPassword) {
+      setPendingLockedRoom({
+        roomCode: room.roomCode,
+        hostName: room.hostName,
+        passCheck: room.passCheck,
+      });
+      setPasswordInput('');
+      setPasswordError('');
+      return;
+    }
+    setShowQrPanel(false);
+    roomSync.joinRoom(room.roomCode);
+  };
+
+  const handleSubmitRoomPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingLockedRoom) return;
+    const ok = await roomSync.verifyAndJoinWithPassword(
+      pendingLockedRoom.roomCode,
+      passwordInput,
+      pendingLockedRoom.passCheck
+    );
+    if (!ok) {
+      setPasswordError('密碼不正確，請重新輸入');
+      return;
+    }
+    setPendingLockedRoom(null);
+    setPasswordInput('');
+    setPasswordError('');
+    setShowQrPanel(false);
+  };
 
   const recentAuthors = useMemo(() => {
     if (!activeTopic) return [];
@@ -588,7 +716,7 @@ export function DailyLifeScreen({
         className="hidden"
       />
 
-      {/* Live Multi-Phone Sync Room Bar (Zero-Backend WebRTC P2P) */}
+      {/* Live Multi-Phone Sync Room Bar + Public Room Directory */}
       <section
         aria-label="多機即時同步房"
         className="rounded-2xl bg-[#1D2432]/90 border border-white/10 p-3.5 space-y-3"
@@ -605,11 +733,7 @@ export function DailyLifeScreen({
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowJoinInput(false);
-                    setShowQrPanel(true);
-                    roomSync.openRoom();
-                  }}
+                  onClick={handleOpenCreateRoomModal}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-[#D8B46C] hover:bg-[#e1c07d] text-[#141923] transition-colors cursor-pointer"
                 >
                   <QrCode className="w-3.5 h-3.5" />
@@ -631,6 +755,7 @@ export function DailyLifeScreen({
                   e.preventDefault();
                   const clean = normalizeRoomCode(joinCodeInput);
                   if (clean.length >= 4) {
+                    setShowQrPanel(false);
                     roomSync.joinRoom(clean);
                     setShowJoinInput(false);
                   }
@@ -656,11 +781,77 @@ export function DailyLifeScreen({
                 </button>
               </form>
             )}
+
+            {/* Live Room Directory List */}
+            <div className="pt-2.5 border-t border-white/10 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#9DA6B8]">
+                  <Users className="w-3.5 h-3.5 text-[#7FB3A8]" />
+                  線上同步房清單（{matchingListedRooms.length}）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => directoryRef.current?.refresh()}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#9DA6B8] hover:text-[#EDEAE3] cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  重新整理
+                </button>
+              </div>
+
+              {matchingListedRooms.length === 0 ? (
+                <p className="text-[11px] text-[#9DA6B8]/75 py-1">
+                  目前沒有公開中的{isPhotoMode ? '每日拍照' : '每日主題'}同步房，點「開同步房」就能開一間讓大家加入。
+                </p>
+              ) : (
+                <ul className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
+                  {matchingListedRooms.map((room) => (
+                    <li
+                      key={room.roomCode}
+                      className="rounded-xl bg-[#141923]/85 border border-white/10 px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-medium text-[#EDEAE3] truncate">
+                            {room.hostName} 的房間
+                          </span>
+                          <span className="text-[10px] tracking-[0.12em] text-[#D8B46C] font-semibold">
+                            {room.roomCode}
+                          </span>
+                          {room.hasPassword ? (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-[#C88A78]/20 text-[#E6B09F]">
+                              <Lock className="w-2.5 h-2.5" />
+                              需密碼
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-[#7FB3A8]/18 text-[#7FB3A8]">
+                              <LockOpen className="w-2.5 h-2.5" />
+                              開放
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[#9DA6B8] truncate">
+                          {room.category} · {room.peerCount} 台在線
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleTapListedRoom(room)}
+                        className="shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#7FB3A8] hover:bg-[#91c4b9] text-[#141923] transition-colors cursor-pointer"
+                      >
+                        進入
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </>
         ) : (
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
                 <span
                   className={`w-2 h-2 rounded-full shrink-0 ${
                     roomSync.syncStatus === 'connected'
@@ -677,6 +868,12 @@ export function DailyLifeScreen({
                     {roomSync.roomCode}
                   </strong>
                 </span>
+                {roomSync.hasPassword && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-[#C88A78]/20 text-[#E6B09F]">
+                    <Lock className="w-2.5 h-2.5" />
+                    密碼
+                  </span>
+                )}
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-[#9DA6B8] tabular-nums">
                   {roomSync.peerCount} 台在線
                 </span>
@@ -1231,6 +1428,134 @@ export function DailyLifeScreen({
             </button>
           )}
         </div>
+      </ModalDialog>
+
+      {/* Create Sync Room Modal (Public Listing + Optional Password) */}
+      <ModalDialog
+        open={createRoomOpen}
+        onClose={() => setCreateRoomOpen(false)}
+        title="建立即時同步房"
+        subtitle="可自由決定是否出現在公開同步房清單，以及是否設定進房密碼。"
+      >
+        <form onSubmit={handleConfirmCreateRoom} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-[#9DA6B8]">
+              房主暱稱（顯示於房間清單）
+            </label>
+            <input
+              type="text"
+              value={createHostName}
+              maxLength={14}
+              onChange={(e) => setCreateHostName(e.target.value)}
+              placeholder="例如：小凱"
+              className="w-full rounded-xl bg-[#141923] border border-white/15 focus:border-[#D8B46C] focus:outline-none px-3.5 py-2.5 text-sm text-[#EDEAE3]"
+            />
+          </div>
+
+          <label className="flex items-center justify-between gap-3 rounded-2xl bg-[#141923]/80 border border-white/10 p-3 cursor-pointer">
+            <div>
+              <span className="text-sm text-[#EDEAE3] block">
+                顯示於「線上同步房清單」
+              </span>
+              <span className="text-xs text-[#9DA6B8]">
+                開啟後朋友免掃碼也能直接從清單看到並點擊進入
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={createIsPublic}
+              onChange={(e) => setCreateIsPublic(e.target.checked)}
+              className="w-5 h-5 accent-[#7FB3A8] shrink-0 cursor-pointer"
+            />
+          </label>
+
+          <div className="rounded-2xl bg-[#141923]/80 border border-white/10 p-3 space-y-3">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <div>
+                <span className="text-sm text-[#EDEAE3] block">
+                  設定進房密碼
+                </span>
+                <span className="text-xs text-[#9DA6B8]">
+                  開啟後其他人必須輸入正確密碼才能進房並解密照片
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={createUsePassword}
+                onChange={(e) => setCreateUsePassword(e.target.checked)}
+                className="w-5 h-5 accent-[#D8B46C] shrink-0 cursor-pointer"
+              />
+            </label>
+
+            {createUsePassword && (
+              <input
+                type="text"
+                value={createPassword}
+                maxLength={16}
+                required
+                onChange={(e) => setCreatePassword(e.target.value)}
+                placeholder="輸入房間密碼（如 1234 或英文詞）"
+                className="w-full rounded-xl bg-[#1D2432] border border-[#D8B46C]/45 focus:border-[#D8B46C] focus:outline-none px-3.5 py-2.5 text-sm text-[#EDEAE3]"
+              />
+            )}
+          </div>
+
+          <button
+            type="submit"
+            disabled={createUsePassword && createPassword.trim().length === 0}
+            className="w-full py-3 rounded-2xl bg-[#D8B46C] hover:bg-[#e1c07d] disabled:opacity-40 text-[#141923] font-semibold text-sm transition-colors cursor-pointer"
+          >
+            建立同步房
+          </button>
+        </form>
+      </ModalDialog>
+
+      {/* Enter Password Modal for Locked Rooms */}
+      <ModalDialog
+        open={Boolean(pendingLockedRoom)}
+        onClose={() => {
+          setPendingLockedRoom(null);
+          setPasswordInput('');
+          setPasswordError('');
+          roomSync.dismissPasswordPrompt();
+        }}
+        title="此同步房需要密碼"
+        subtitle={
+          pendingLockedRoom
+            ? `房間 ${pendingLockedRoom.roomCode}${
+                pendingLockedRoom.hostName
+                  ? `（${pendingLockedRoom.hostName}）`
+                  : ''
+              } 已設定密碼保護，請輸入房主提供的密碼。`
+            : undefined
+        }
+      >
+        <form onSubmit={handleSubmitRoomPassword} className="space-y-4">
+          <div className="space-y-1.5">
+            <input
+              type="password"
+              value={passwordInput}
+              maxLength={16}
+              autoFocus
+              onChange={(e) => {
+                setPasswordInput(e.target.value);
+                setPasswordError('');
+              }}
+              placeholder="輸入進房密碼"
+              className="w-full rounded-xl bg-[#141923] border border-white/15 focus:border-[#D8B46C] focus:outline-none px-3.5 py-2.5 text-sm text-[#EDEAE3]"
+            />
+            {passwordError && (
+              <p className="text-xs text-[#E6B09F]">{passwordError}</p>
+            )}
+          </div>
+          <button
+            type="submit"
+            disabled={passwordInput.trim().length === 0}
+            className="w-full py-3 rounded-2xl bg-[#D8B46C] hover:bg-[#e1c07d] disabled:opacity-40 text-[#141923] font-semibold text-sm transition-colors cursor-pointer"
+          >
+            驗證並進入房間
+          </button>
+        </form>
       </ModalDialog>
 
       {/* Photo Lightbox */}

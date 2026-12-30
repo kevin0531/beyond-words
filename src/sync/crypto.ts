@@ -9,6 +9,7 @@ export interface EncryptedEnvelope {
 export interface RoomCryptoContext {
   topicNamespace: string;
   key: CryptoKey;
+  passCheck: string;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -36,26 +37,49 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 /**
+ * Computes a short salted verification digest for checking a room password
+ * without ever transmitting the plaintext password over the wire.
+ */
+export async function computePasswordVerifier(
+  roomCode: string,
+  password: string
+): Promise<string> {
+  const encoder = new TextEncoder();
+  const normalizedCode = roomCode.trim().toUpperCase();
+  const cleanPass = password.trim();
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    encoder.encode(`${APP_SALT}:verify:${normalizedCode}:${cleanPass}`)
+  );
+  return bytesToHex(new Uint8Array(digest)).slice(0, 20);
+}
+
+/**
  * Derives an opaque room namespace hash + AES-256-GCM encryption key from the
- * room code so no plaintext photos, comments, or room codes ever touch the relay.
+ * room code and optional room password. When a password is set, anyone without
+ * the password cannot decrypt photos or messages even if they sniff the relay.
  */
 export async function deriveRoomCrypto(
-  roomCode: string
+  roomCode: string,
+  password = ''
 ): Promise<RoomCryptoContext> {
   const encoder = new TextEncoder();
   const normalized = roomCode.trim().toUpperCase();
+  const cleanPass = password.trim();
 
-  // Opaque topic prefix (first 20 hex chars of SHA-256)
+  // Opaque topic prefix derived only from roomCode so peers can find lock status
   const nsDigest = await crypto.subtle.digest(
     'SHA-256',
     encoder.encode(`${APP_SALT}:ns:${normalized}`)
   );
   const topicNamespace = `bw2/${bytesToHex(new Uint8Array(nsDigest)).slice(0, 20)}`;
 
-  // Derive 256-bit AES-GCM key via PBKDF2
+  const passCheck = await computePasswordVerifier(normalized, cleanPass);
+
+  // Derive 256-bit AES-GCM key via PBKDF2 from BOTH roomCode and password
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
-    encoder.encode(`${APP_SALT}:key:${normalized}`),
+    encoder.encode(`${APP_SALT}:key:${normalized}:${cleanPass}`),
     'PBKDF2',
     false,
     ['deriveKey']
@@ -74,7 +98,7 @@ export async function deriveRoomCrypto(
     ['encrypt', 'decrypt']
   );
 
-  return { topicNamespace, key };
+  return { topicNamespace, key, passCheck };
 }
 
 export async function encryptJsonPayload(

@@ -6,6 +6,7 @@ import {
   RoomCryptoContext,
 } from './crypto';
 import { MqttWsClient } from './mqttWsClient';
+import { DAILY_DIRECTORY_PREFIX, ListedDailyRoom } from './roomDirectory';
 import { normalizeRoomCode, SyncStatus } from './transport';
 
 export interface DailyTopicMetaPayload {
@@ -19,11 +20,26 @@ export interface DailyTopicMetaPayload {
   expiresAt: number;
 }
 
+export interface RoomLockInfo {
+  hasPassword: boolean;
+  passCheck: string;
+  hostName?: string;
+}
+
 export type DailyRoomEvent =
   | { type: 'META'; meta: DailyTopicMetaPayload }
   | { type: 'UPSERT_ENTRY'; topicId: string; entry: DailyEntry }
   | { type: 'DELETE_ENTRY'; topicId: string; entryId: string }
-  | { type: 'SYNC_REQ'; requesterId: string };
+  | { type: 'SYNC_REQ'; requesterId: string }
+  | { type: 'PASSWORD_REQUIRED'; lock: RoomLockInfo };
+
+export interface DailyRoomAnnouncement {
+  isPublic: boolean;
+  hostName: string;
+  kind: DailyTopicKind;
+  category: string;
+  hasPassword: boolean;
+}
 
 export interface DailyRoomCallbacks {
   onStatusChange: (status: SyncStatus, detail?: string) => void;
@@ -57,36 +73,44 @@ export function extractTopicMeta(
 
 /**
  * End-to-End Encrypted (AES-256-GCM) MQTT-over-WSS sync transport for
- * Daily Photo & Daily Life rooms.
- *
- * Entries are strictly scoped under `${ns}/t/${topicId}/e/${entryId}` so
- * switching or rerolling prompts always keeps photos & comments attached to
- * their own topic.
+ * Daily Photo & Daily Life rooms, with optional room password protection
+ * and automatic live room directory publishing.
  */
 export class DailyRoomTransport {
   readonly roomCode: string;
   readonly clientId: string;
+  readonly role: 'host' | 'guest';
 
+  private readonly password: string;
   private readonly callbacks: DailyRoomCallbacks;
+  private announcement: DailyRoomAnnouncement | null;
   private cryptoCtx: RoomCryptoContext | null = null;
   private client: MqttWsClient | null = null;
   private broadcastChannel: BroadcastChannel | null = null;
+  private lobbyBroadcastChannel: BroadcastChannel | null = null;
   private onlinePeers = new Set<string>();
   private destroyed = false;
   private pendingActions: Array<() => void> = [];
   private lastSyncReqAt = 0;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
+    role: 'host' | 'guest',
     roomCode: string,
     clientId: string,
+    password: string,
+    announcement: DailyRoomAnnouncement | null,
     callbacks: DailyRoomCallbacks
   ) {
+    this.role = role;
     this.roomCode = normalizeRoomCode(roomCode);
     this.clientId = clientId;
+    this.password = password.trim();
+    this.announcement = announcement;
     this.callbacks = callbacks;
     this.onlinePeers.add(clientId);
 
-    this.initBroadcastChannel();
+    this.initBroadcastChannels();
     this.bindLifecycleListeners();
     void this.initEncryptedRelay();
   }
@@ -120,41 +144,143 @@ export class DailyRoomTransport {
     window.removeEventListener('online', this.handleVisibilityOrOnline);
   }
 
-  private initBroadcastChannel(): void {
+  private initBroadcastChannels(): void {
     if (typeof BroadcastChannel === 'undefined') return;
     try {
       this.broadcastChannel = new BroadcastChannel(
         `beyond-words-daily-v3-${this.roomCode}`
       );
       this.broadcastChannel.onmessage = (
-        event: MessageEvent<{ senderId: string; payload: DailyRoomEvent }>
+        event: MessageEvent<{
+          senderId: string;
+          passCheck?: string;
+          payload: DailyRoomEvent;
+        }>
       ) => {
         if (this.destroyed) return;
         const data = event.data;
         if (!data || data.senderId === this.clientId) return;
+        if (
+          data.payload.type !== 'PASSWORD_REQUIRED' &&
+          data.payload.type !== 'SYNC_REQ' &&
+          data.passCheck &&
+          this.cryptoCtx &&
+          data.passCheck !== this.cryptoCtx.passCheck
+        ) {
+          return;
+        }
         this.callbacks.onEvent(data.payload);
       };
     } catch {
       this.broadcastChannel = null;
     }
+
+    if (this.role === 'host') {
+      try {
+        this.lobbyBroadcastChannel = new BroadcastChannel(
+          'beyond-words-daily-lobby-v1'
+        );
+        this.lobbyBroadcastChannel.onmessage = (
+          event: MessageEvent<{ type?: string }>
+        ) => {
+          if (this.destroyed) return;
+          if (event.data?.type === 'PING') {
+            this.publishDirectoryListing();
+          }
+        };
+      } catch {
+        this.lobbyBroadcastChannel = null;
+      }
+    }
+  }
+
+  private buildListingPayload(): ListedDailyRoom | null {
+    if (
+      this.role !== 'host' ||
+      !this.announcement ||
+      !this.announcement.isPublic ||
+      !this.cryptoCtx
+    ) {
+      return null;
+    }
+    return {
+      roomCode: this.roomCode,
+      hostName: this.announcement.hostName,
+      kind: this.announcement.kind,
+      category: this.announcement.category,
+      hasPassword: this.announcement.hasPassword,
+      passCheck: this.announcement.hasPassword
+        ? this.cryptoCtx.passCheck
+        : undefined,
+      peerCount: this.onlinePeers.size,
+      updatedAt: Date.now(),
+    };
+  }
+
+  private publishDirectoryListing(): void {
+    const listing = this.buildListingPayload();
+    if (!listing) return;
+
+    try {
+      this.lobbyBroadcastChannel?.postMessage({
+        type: 'ANNOUNCE',
+        room: listing,
+      });
+    } catch {
+      // Ignore
+    }
+
+    if (this.client?.isConnected) {
+      this.client.publish(
+        `${DAILY_DIRECTORY_PREFIX}/r/${this.roomCode}`,
+        JSON.stringify(listing),
+        true
+      );
+    }
+  }
+
+  private publishLockBanner(): void {
+    if (this.role !== 'host' || !this.cryptoCtx || !this.client?.isConnected) {
+      return;
+    }
+    const lock: RoomLockInfo = {
+      hasPassword: Boolean(this.password),
+      passCheck: this.cryptoCtx.passCheck,
+      hostName: this.announcement?.hostName,
+    };
+    this.client.publish(
+      `${this.cryptoCtx.topicNamespace}/lock`,
+      JSON.stringify(lock),
+      true
+    );
+  }
+
+  updateAnnouncementCategory(category: string): void {
+    if (!this.announcement) return;
+    this.announcement = { ...this.announcement, category };
+    this.publishDirectoryListing();
   }
 
   private async initEncryptedRelay(): Promise<void> {
     this.callbacks.onStatusChange('connecting', '正在建立加密同步連線…');
 
     try {
-      const ctx = await deriveRoomCrypto(this.roomCode);
+      const ctx = await deriveRoomCrypto(this.roomCode, this.password);
       if (this.destroyed) return;
       this.cryptoCtx = ctx;
 
       const ns = ctx.topicNamespace;
       const presenceTopic = `${ns}/p/${this.clientId}`;
+      const willTopic =
+        this.role === 'host' && this.announcement?.isPublic
+          ? `${DAILY_DIRECTORY_PREFIX}/r/${this.roomCode}`
+          : presenceTopic;
 
       this.client = new MqttWsClient({
         brokerUrls: MQTT_WSS_BROKERS,
         clientId: `bw_${this.clientId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 18)}`,
         will: {
-          topic: presenceTopic,
+          topic: willTopic,
           payload: '',
           retain: true,
         },
@@ -162,12 +288,30 @@ export class DailyRoomTransport {
           if (this.destroyed) return;
           this.callbacks.onStatusChange(
             'connected',
-            '已加密連線，所有手機即時同步照片與留言'
+            this.password
+              ? '已加密連線（密碼保護中）'
+              : '已加密連線，所有手機即時同步照片與留言'
           );
           this.client?.subscribe(`${ns}/#`);
           this.client?.publish(presenceTopic, '1', true);
 
-          this.requestSyncFromPeers(true);
+          if (this.role === 'host') {
+            this.publishLockBanner();
+            if (this.announcement?.isPublic) {
+              this.client?.subscribe(`${DAILY_DIRECTORY_PREFIX}/ping`);
+              this.publishDirectoryListing();
+              if (this.heartbeatTimer !== null) {
+                clearInterval(this.heartbeatTimer);
+              }
+              this.heartbeatTimer = setInterval(() => {
+                if (!this.destroyed) {
+                  this.publishDirectoryListing();
+                }
+              }, 16_000);
+            }
+          } else {
+            this.requestSyncFromPeers(true);
+          }
 
           const queued = [...this.pendingActions];
           this.pendingActions = [];
@@ -194,10 +338,32 @@ export class DailyRoomTransport {
     payload: string
   ): Promise<void> {
     if (!this.cryptoCtx) return;
+
+    // Lobby discovery ping -> host re-announces immediately
+    if (topic === `${DAILY_DIRECTORY_PREFIX}/ping` && this.role === 'host') {
+      this.publishDirectoryListing();
+      return;
+    }
+
     const ns = this.cryptoCtx.topicNamespace;
     if (!topic.startsWith(`${ns}/`)) return;
 
     const sub = topic.slice(ns.length + 1);
+
+    // Room lock info (plaintext metadata only — contains verifier hash, never password)
+    if (sub === 'lock' && payload) {
+      if (this.role === 'guest') {
+        try {
+          const lock = JSON.parse(payload) as RoomLockInfo;
+          if (lock.hasPassword && lock.passCheck !== this.cryptoCtx.passCheck) {
+            this.callbacks.onEvent({ type: 'PASSWORD_REQUIRED', lock });
+          }
+        } catch {
+          // Ignore
+        }
+      }
+      return;
+    }
 
     // Presence sub-topic
     if (sub.startsWith('p/')) {
@@ -209,6 +375,9 @@ export class DailyRoomTransport {
       }
       this.onlinePeers.add(this.clientId);
       this.callbacks.onPeerCountChange(this.onlinePeers.size);
+      if (this.role === 'host') {
+        this.publishDirectoryListing();
+      }
       return;
     }
 
@@ -227,11 +396,22 @@ export class DailyRoomTransport {
 
     if (!payload) return;
 
+    // Unencrypted lightweight sync ping so passwordless joiners still get lock banner from host
+    if (sub === 'hello') {
+      if (this.role === 'host' && payload !== this.clientId) {
+        this.publishLockBanner();
+        this.callbacks.onEvent({ type: 'SYNC_REQ', requesterId: payload });
+      }
+      return;
+    }
+
     const decrypted = await decryptJsonPayload(this.cryptoCtx, payload);
-    if (!decrypted || typeof decrypted !== 'object') return;
+    if (!decrypted || typeof decrypted !== 'object') {
+      // Decryption failed -> likely wrong password for a locked room
+      return;
+    }
     const envelope = decrypted as Record<string, unknown>;
 
-    // Ignore our own echoed publishes
     if (envelope.__senderId === this.clientId) {
       return;
     }
@@ -277,6 +457,7 @@ export class DailyRoomTransport {
     try {
       this.broadcastChannel.postMessage({
         senderId: this.clientId,
+        passCheck: this.cryptoCtx?.passCheck,
         payload,
       });
     } catch {
@@ -295,6 +476,8 @@ export class DailyRoomTransport {
     this.runWhenReady(() => {
       if (!this.cryptoCtx || !this.client) return;
       const ctx = this.cryptoCtx;
+      // Send lightweight hello so Host replies with lock info even if guest lacks password yet
+      this.client.publish(`${ctx.topicNamespace}/hello`, this.clientId, false);
       void encryptJsonPayload(ctx, {
         __senderId: this.clientId,
         requesterId: this.clientId,
@@ -394,7 +577,12 @@ export class DailyRoomTransport {
         '1',
         true
       );
-      this.requestSyncFromPeers(force);
+      if (this.role === 'host') {
+        this.publishLockBanner();
+        this.publishDirectoryListing();
+      } else {
+        this.requestSyncFromPeers(force);
+      }
     }
   }
 
@@ -402,12 +590,40 @@ export class DailyRoomTransport {
     this.destroyed = true;
     this.unbindLifecycleListeners();
 
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
     if (this.cryptoCtx && this.client?.isConnected) {
       this.client.publish(
         `${this.cryptoCtx.topicNamespace}/p/${this.clientId}`,
         '',
         true
       );
+      if (this.role === 'host' && this.announcement?.isPublic) {
+        this.client.publish(
+          `${DAILY_DIRECTORY_PREFIX}/r/${this.roomCode}`,
+          '',
+          true
+        );
+        this.client.publish(
+          `${DAILY_DIRECTORY_PREFIX}/closed`,
+          JSON.stringify({ roomCode: this.roomCode }),
+          false
+        );
+      }
+    }
+
+    if (this.role === 'host') {
+      try {
+        this.lobbyBroadcastChannel?.postMessage({
+          type: 'CLOSED',
+          roomCode: this.roomCode,
+        });
+      } catch {
+        // Ignore
+      }
     }
 
     this.client?.destroy();
@@ -420,5 +636,12 @@ export class DailyRoomTransport {
       // Ignore
     }
     this.broadcastChannel = null;
+
+    try {
+      this.lobbyBroadcastChannel?.close();
+    } catch {
+      // Ignore
+    }
+    this.lobbyBroadcastChannel = null;
   }
 }

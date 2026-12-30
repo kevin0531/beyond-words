@@ -4,10 +4,12 @@ import { BUILTIN_DECK, getCardsByTier } from '../data/deck';
 import { DAILY_RETENTION_DAYS } from './dailyStorage';
 import { ChunkReassembler, encodeForWebRTC } from '../sync/chunking';
 import {
+  computePasswordVerifier,
   decryptJsonPayload,
   deriveRoomCrypto,
   encryptJsonPayload,
 } from '../sync/crypto';
+import { sanitizeListedRoom } from '../sync/roomDirectory';
 import {
   mergeDailyEntries,
   sanitizeDailyEntry,
@@ -492,5 +494,36 @@ describe('security sanitization', () => {
 
     const decryptedByWrongRoom = await decryptJsonPayload(otherRoom, ciphertext);
     expect(decryptedByWrongRoom).toBeNull();
+  });
+
+  it('derives distinct E2EE keys and verifiers for password-protected rooms and sanitizes directory listings', async () => {
+    const hostLocked = await deriveRoomCrypto('K7M9P2', 'secret88');
+    const guestRightPass = await deriveRoomCrypto('K7M9P2', 'secret88');
+    const guestWrongPass = await deriveRoomCrypto('K7M9P2', 'wrong00');
+
+    expect(hostLocked.topicNamespace).toBe(guestWrongPass.topicNamespace);
+    expect(hostLocked.passCheck).toBe(
+      await computePasswordVerifier('K7M9P2', 'secret88')
+    );
+    expect(hostLocked.passCheck).not.toBe(guestWrongPass.passCheck);
+
+    const ct = await encryptJsonPayload(hostLocked, { msg: '私密照片' });
+    expect(await decryptJsonPayload(guestRightPass, ct)).toEqual({
+      msg: '私密照片',
+    });
+    expect(await decryptJsonPayload(guestWrongPass, ct)).toBeNull();
+
+    const listing = sanitizeListedRoom({
+      roomCode: 'k7m9p2',
+      hostName: '小凱',
+      kind: 'photo',
+      category: '手邊飲品',
+      hasPassword: true,
+      passCheck: hostLocked.passCheck,
+      peerCount: 2,
+    });
+    expect(listing?.roomCode).toBe('K7M9P2');
+    expect(listing?.hasPassword).toBe(true);
+    expect(listing?.passCheck).toBe(hostLocked.passCheck);
   });
 });
