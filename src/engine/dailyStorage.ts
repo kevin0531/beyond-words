@@ -44,6 +44,13 @@ function writeFallback(records: DailyTopicRecord[]): void {
   }
 }
 
+export function isRecordExpiredOrEmpty(
+  record: DailyTopicRecord,
+  now: number = Date.now()
+): boolean {
+  return record.expiresAt <= now || !Array.isArray(record.entries) || record.entries.length === 0;
+}
+
 export async function loadActiveDailyTopics(
   now: number = Date.now()
 ): Promise<DailyTopicRecord[]> {
@@ -56,12 +63,14 @@ export async function loadActiveDailyTopics(
       req.onerror = () => reject(req.error);
     });
 
-    const expiredIds = all.filter((r) => r.expiresAt <= now).map((r) => r.id);
-    if (expiredIds.length > 0) {
+    const removableIds = all
+      .filter((r) => isRecordExpiredOrEmpty(r, now))
+      .map((r) => r.id);
+    if (removableIds.length > 0) {
       await new Promise<void>((resolve) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         const store = tx.objectStore(STORE_NAME);
-        for (const id of expiredIds) {
+        for (const id of removableIds) {
           store.delete(id);
         }
         tx.oncomplete = () => resolve();
@@ -74,7 +83,7 @@ export async function loadActiveDailyTopics(
         ...r,
         expiresAt: Math.min(r.expiresAt, r.createdAt + DAILY_RETENTION_MS),
       }))
-      .filter((r) => r.expiresAt > now)
+      .filter((r) => !isRecordExpiredOrEmpty(r, now))
       .sort((a, b) => b.createdAt - a.createdAt);
   } catch {
     const valid = readFallback()
@@ -82,7 +91,7 @@ export async function loadActiveDailyTopics(
         ...r,
         expiresAt: Math.min(r.expiresAt, r.createdAt + DAILY_RETENTION_MS),
       }))
-      .filter((r) => r.expiresAt > now)
+      .filter((r) => !isRecordExpiredOrEmpty(r, now))
       .sort((a, b) => b.createdAt - a.createdAt);
     writeFallback(valid);
     return valid;

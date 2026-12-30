@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { DAILY_PHOTO_PROMPTS } from '../data/dailyPhotoPrompts';
 import { BUILTIN_DECK, getCardsByTier } from '../data/deck';
-import { DAILY_RETENTION_DAYS } from './dailyStorage';
+import {
+  DAILY_RETENTION_DAYS,
+  isRecordExpiredOrEmpty,
+} from './dailyStorage';
 import { ChunkReassembler, encodeForWebRTC } from '../sync/chunking';
 import {
   computePasswordVerifier,
@@ -51,9 +54,26 @@ describe('BUILTIN_DECK integrity', () => {
     }
   });
 
-  it('contains 30 unique arm-reach daily photo prompts and 15-day retention', () => {
+  it('contains 30 unique arm-reach daily photo prompts and 15-day retention with auto-prune for empty topics', () => {
     expect(DAILY_PHOTO_PROMPTS.length).toBe(30);
     expect(DAILY_RETENTION_DAYS).toBe(15);
+    const now = Date.now();
+    expect(
+      isRecordExpiredOrEmpty(
+        {
+          id: 'empty-1',
+          kind: 'photo',
+          dateKey: '2026-12-30',
+          promptId: 'photo-01',
+          prompt: 'test',
+          category: 'test',
+          createdAt: now,
+          expiresAt: now + 86_400_000,
+          entries: [],
+        },
+        now
+      )
+    ).toBe(true);
     const ids = new Set(DAILY_PHOTO_PROMPTS.map((p) => p.id));
     expect(ids.size).toBe(30);
     for (const p of DAILY_PHOTO_PROMPTS) {

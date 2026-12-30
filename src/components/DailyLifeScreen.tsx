@@ -166,7 +166,7 @@ export function DailyLifeScreen({
   );
 
   const persistTopicLocally = useCallback(
-    async (updated: DailyTopicRecord) => {
+    async (updated: DailyTopicRecord, keepEmptyInDb = false) => {
       const normalized: DailyTopicRecord = {
         ...updated,
         kind: updated.kind ?? kind,
@@ -178,7 +178,11 @@ export function DailyLifeScreen({
           : [normalized, ...prev];
         return next.sort((a, b) => b.createdAt - a.createdAt);
       });
-      await saveDailyTopic(normalized);
+      if (normalized.entries.length > 0 || keepEmptyInDb) {
+        await saveDailyTopic(normalized);
+      } else {
+        await deleteDailyTopic(normalized.id);
+      }
       return normalized;
     },
     [kind]
@@ -196,9 +200,12 @@ export function DailyLifeScreen({
       // Synchronously refresh React UI immediately before awaiting IndexedDB
       setTopics((prev) => {
         const exists = prev.some((t) => t.id === normalized.id);
+        const cleaned = prev.filter(
+          (t) => t.id === normalized.id || t.entries.length > 0
+        );
         const next = exists
-          ? prev.map((t) => (t.id === normalized.id ? normalized : t))
-          : [normalized, ...prev];
+          ? cleaned.map((t) => (t.id === normalized.id ? normalized : t))
+          : [normalized, ...cleaned];
         return next.sort((a, b) => b.createdAt - a.createdAt);
       });
       if (options?.switchActive !== false) {
@@ -208,7 +215,11 @@ export function DailyLifeScreen({
         setStatusMessage(options.notice);
         window.setTimeout(() => setStatusMessage(''), 2600);
       }
-      void saveDailyTopic(normalized);
+      if (normalized.entries.length > 0) {
+        void saveDailyTopic(normalized);
+      } else {
+        void deleteDailyTopic(normalized.id);
+      }
     },
     [kind]
   );
@@ -218,27 +229,25 @@ export function DailyLifeScreen({
     onReceiveSyncedTopic: handleReceiveSyncedTopic,
   });
 
-  // Load topics for this kind from IndexedDB
+  // Load saved topics (empty ones are automatically purged); create an unsaved
+  // in-memory draft for today if none exists yet.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setStatusMessage('');
 
-    void loadActiveDailyTopics().then(async (allLoaded) => {
+    void loadActiveDailyTopics().then((allLoaded) => {
       if (cancelled) return;
       const filtered = allLoaded.filter((t) => (t.kind ?? 'life') === kind);
       const todayKey = formatDateKey();
       const hasToday = filtered.some((t) => t.dateKey === todayKey);
 
       if (filtered.length === 0 || !hasToday) {
-        const fresh = createTopicForToday(kind, avoidAudioPrompts);
-        await saveDailyTopic(fresh);
-        const merged = [fresh, ...filtered];
-        if (!cancelled) {
-          setTopics(merged);
-          setActiveTopicId(fresh.id);
-          setLoading(false);
-        }
+        const draft = createTopicForToday(kind, avoidAudioPrompts);
+        const merged = [draft, ...filtered];
+        setTopics(merged);
+        setActiveTopicId(draft.id);
+        setLoading(false);
       } else {
         setTopics(filtered);
         setActiveTopicId(filtered[0].id);
@@ -401,16 +410,45 @@ export function DailyLifeScreen({
   };
 
   const persistAndBroadcast = async (updated: DailyTopicRecord) => {
-    const saved = await persistTopicLocally(updated);
+    const saved = await persistTopicLocally(updated, roomSync.role !== 'off');
     if (roomSync.role === 'host') {
       roomSync.pushTopicUpdate(saved);
     }
   };
 
   const handleSelectTopic = (topic: DailyTopicRecord) => {
+    // Auto-delete any empty unsaved draft topics when switching away without an active room
+    if (roomSync.role === 'off') {
+      const emptiesToDelete = topics.filter(
+        (t) => t.id !== topic.id && t.entries.length === 0
+      );
+      if (emptiesToDelete.length > 0) {
+        setTopics((prev) =>
+          prev.filter((t) => t.id === topic.id || t.entries.length > 0)
+        );
+        for (const empty of emptiesToDelete) {
+          void deleteDailyTopic(empty.id);
+        }
+      }
+    }
     setActiveTopicId(topic.id);
     if (roomSync.role === 'host') {
       roomSync.pushTopicUpdate(topic);
+    }
+  };
+
+  const handleLeaveSyncRoom = () => {
+    roomSync.leaveRoom();
+    // If leaving a room whose topic still has zero entries, auto-delete it
+    if (activeTopic && activeTopic.entries.length === 0) {
+      void deleteDailyTopic(activeTopic.id);
+      const nonEmptyOthers = topics.filter(
+        (t) => t.id !== activeTopic.id && t.entries.length > 0
+      );
+      if (nonEmptyOthers.length > 0) {
+        setTopics(nonEmptyOthers);
+        setActiveTopicId(nonEmptyOthers[0].id);
+      }
     }
   };
 
@@ -541,7 +579,23 @@ export function DailyLifeScreen({
       ...activeTopic,
       entries: activeTopic.entries.filter((e) => e.id !== entryId),
     };
-    await persistTopicLocally(updated);
+    const isNowEmptyWithoutRoom =
+      updated.entries.length === 0 && roomSync.role === 'off';
+
+    if (isNowEmptyWithoutRoom) {
+      await deleteDailyTopic(updated.id);
+      const others = topics.filter(
+        (t) => t.id !== updated.id && t.entries.length > 0
+      );
+      if (others.length > 0) {
+        setTopics(others);
+        setActiveTopicId(others[0].id);
+        showNotice('該主題已無留言，已自動移除');
+        return;
+      }
+    }
+
+    await persistTopicLocally(updated, roomSync.role !== 'off');
     if (roomSync.role !== 'off') {
       roomSync.sendDeleteEntryToRoom(activeTopic.id, entryId);
     }
@@ -553,6 +607,12 @@ export function DailyLifeScreen({
     const picked = isPhotoMode
       ? pickRandomDailyPhotoPrompt(activeTopic?.promptId)
       : pickRandomDailyPrompt(avoidAudioPrompts, activeTopic?.promptId);
+
+    // If current topic is empty and not in a room, replace it cleanly instead of keeping an empty card
+    if (activeTopic && activeTopic.entries.length === 0 && roomSync.role === 'off') {
+      await deleteDailyTopic(activeTopic.id);
+    }
+
     const fresh: DailyTopicRecord = {
       id: `${kind}-${dateKey}-${now.toString(36)}`,
       kind,
@@ -564,8 +624,15 @@ export function DailyLifeScreen({
       expiresAt: now + DAILY_RETENTION_MS,
       entries: [],
     };
-    await persistAndBroadcast(fresh);
+    setTopics((prev) => {
+      const kept = prev.filter((t) => t.entries.length > 0);
+      return [fresh, ...kept].sort((a, b) => b.createdAt - a.createdAt);
+    });
     setActiveTopicId(fresh.id);
+    if (roomSync.role === 'host') {
+      await saveDailyTopic(fresh);
+      roomSync.pushTopicUpdate(fresh);
+    }
     showNotice(
       isPhotoMode ? '已開啟一個新的每日拍照主題' : '已開啟一個新的每日生活主題'
     );
@@ -575,11 +642,13 @@ export function DailyLifeScreen({
     await deleteDailyTopic(id);
     const remaining = topics.filter((t) => t.id !== id);
     if (remaining.length === 0) {
-      const fresh = createTopicForToday(kind, avoidAudioPrompts);
-      await saveDailyTopic(fresh);
-      setTopics([fresh]);
-      setActiveTopicId(fresh.id);
-      if (roomSync.role === 'host') roomSync.pushTopicUpdate(fresh);
+      const draft = createTopicForToday(kind, avoidAudioPrompts);
+      setTopics([draft]);
+      setActiveTopicId(draft.id);
+      if (roomSync.role === 'host') {
+        await saveDailyTopic(draft);
+        roomSync.pushTopicUpdate(draft);
+      }
     } else {
       setTopics(remaining);
       if (activeTopicId === id) {
@@ -901,8 +970,8 @@ export function DailyLifeScreen({
                 </button>
                 <button
                   type="button"
-                  onClick={roomSync.leaveRoom}
-                  title="結束即時同步（已收到的照片會保留於手機 15 天）"
+                  onClick={handleLeaveSyncRoom}
+                  title="結束即時同步（無留言的空白主題將自動清除）"
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] bg-white/[0.06] hover:bg-[#C88A78]/20 text-[#9DA6B8] hover:text-[#EDEAE3] cursor-pointer"
                 >
                   <Unplug className="w-3 h-3" />
