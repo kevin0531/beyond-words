@@ -93,8 +93,9 @@ export function RemoteReplyPanel({
       const compressed: string[] = [];
       for (const file of files.slice(0, remainingSlots)) {
         const dataUrl = await compressImageFile(file, {
-          maxDimension: 960,
-          quality: 0.76,
+          maxDimension: 720,
+          quality: 0.68,
+          maxDataUrlChars: 135_000,
         });
         compressed.push(dataUrl);
       }

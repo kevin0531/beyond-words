@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import { Check, Copy, RefreshCw, Unplug } from 'lucide-react';
 import { TIER_META } from '../data/deck';
 import { GameSettings, GameState } from '../types/game';
+import { getCanonicalAppUrl } from '../sync/chunking';
 import { SessionMode, SyncStatus } from '../sync/transport';
 import { ModalDialog } from './ModalDialog';
 
@@ -38,7 +39,7 @@ export function SettingsDrawer({
 
   useEffect(() => {
     if (!open || !roomCode) return;
-    const url = `${window.location.origin}${window.location.pathname}?room=${roomCode}`;
+    const url = `${getCanonicalAppUrl()}?room=${roomCode}`;
     void QRCode.toDataURL(url, {
       width: 180,
       margin: 2,
@@ -50,7 +51,7 @@ export function SettingsDrawer({
 
   const handleCopy = async () => {
     if (!roomCode) return;
-    const url = `${window.location.origin}${window.location.pathname}?room=${roomCode}`;
+    const url = `${getCanonicalAppUrl()}?room=${roomCode}`;
     try {
       await navigator.clipboard.writeText(url);
       setCopied(true);

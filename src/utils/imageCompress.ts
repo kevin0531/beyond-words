@@ -1,18 +1,20 @@
 export interface CompressOptions {
   maxDimension?: number;
   quality?: number;
+  maxDataUrlChars?: number;
 }
 
 /**
  * Compresses an uploaded or camera-captured image into a lightweight JPEG
- * data URL (~60-140 KB) suitable for WebRTC P2P sync and IndexedDB storage.
+ * data URL (~35-95 KB) suitable for fast WebRTC P2P sync and IndexedDB storage.
  */
 export async function compressImageFile(
   file: File,
   options: CompressOptions = {}
 ): Promise<string> {
-  const maxDimension = options.maxDimension ?? 960;
-  const quality = options.quality ?? 0.78;
+  const maxDimension = options.maxDimension ?? 760;
+  const initialQuality = options.quality ?? 0.72;
+  const maxDataUrlChars = options.maxDataUrlChars ?? 135_000; // ~100 KB binary
 
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -34,28 +36,38 @@ export async function compressImageFile(
     element.src = dataUrl;
   });
 
-  let { width, height } = img;
-  if (width > maxDimension || height > maxDimension) {
-    if (width >= height) {
-      height = Math.round((height * maxDimension) / width);
-      width = maxDimension;
-    } else {
-      width = Math.round((width * maxDimension) / height);
-      height = maxDimension;
+  const renderAt = (maxDim: number, quality: number): string => {
+    let { width, height } = img;
+    if (width > maxDim || height > maxDim) {
+      if (width >= height) {
+        height = Math.round((height * maxDim) / width);
+        width = maxDim;
+      } else {
+        width = Math.round((width * maxDim) / height);
+        height = maxDim;
+      }
     }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return dataUrl;
+
+    ctx.fillStyle = '#141923';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+    return canvas.toDataURL('image/jpeg', quality);
+  };
+
+  let result = renderAt(maxDimension, initialQuality);
+  if (result.length > maxDataUrlChars) {
+    result = renderAt(Math.min(maxDimension, 640), 0.62);
   }
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return dataUrl;
-
-  ctx.fillStyle = '#141923';
-  ctx.fillRect(0, 0, width, height);
-  ctx.drawImage(img, 0, 0, width, height);
-
-  return canvas.toDataURL('image/jpeg', quality);
+  if (result.length > maxDataUrlChars) {
+    result = renderAt(520, 0.54);
+  }
+  return result;
 }
 
 export function loadImageElement(src: string): Promise<HTMLImageElement> {

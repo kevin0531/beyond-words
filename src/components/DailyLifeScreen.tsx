@@ -10,6 +10,7 @@ import {
   ImagePlus,
   Loader2,
   QrCode,
+  RefreshCw,
   Send,
   Share2,
   Shuffle,
@@ -36,6 +37,7 @@ import {
   loadActiveDailyTopics,
   saveDailyTopic,
 } from '../engine/dailyStorage';
+import { getCanonicalAppUrl } from '../sync/chunking';
 import { normalizeRoomCode } from '../sync/transport';
 import { useDailyRoomSync } from '../sync/useDailyRoomSync';
 import {
@@ -221,7 +223,7 @@ export function DailyLifeScreen({
       setQrDataUrl('');
       return;
     }
-    const url = `${window.location.origin}${window.location.pathname}?dailyRoom=${roomSync.roomCode}&kind=${kind}`;
+    const url = `${getCanonicalAppUrl()}?dailyRoom=${roomSync.roomCode}&kind=${kind}`;
     void QRCode.toDataURL(url, {
       width: 200,
       margin: 2,
@@ -300,8 +302,9 @@ export function DailyLifeScreen({
       const nextPhotos: string[] = [];
       for (const file of files.slice(0, remaining)) {
         const compressed = await compressImageFile(file, {
-          maxDimension: 860,
-          quality: 0.72,
+          maxDimension: 720,
+          quality: 0.68,
+          maxDataUrlChars: 135_000,
         });
         nextPhotos.push(compressed);
       }
@@ -419,7 +422,7 @@ export function DailyLifeScreen({
 
   const handleCopyInviteLink = async () => {
     if (!roomSync.roomCode) return;
-    const url = `${window.location.origin}${window.location.pathname}?dailyRoom=${roomSync.roomCode}&kind=${kind}`;
+    const url = `${getCanonicalAppUrl()}?dailyRoom=${roomSync.roomCode}&kind=${kind}`;
     try {
       await navigator.clipboard.writeText(url);
       setCopiedLink(true);
@@ -639,6 +642,18 @@ export function DailyLifeScreen({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    roomSync.resyncNow();
+                    showNotice('正在重新同步最新照片與留言…');
+                  }}
+                  title="重新同步房間內所有照片與留言"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/15 text-[#EDEAE3] cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  重整
+                </button>
                 {roomSync.role === 'host' && (
                   <button
                     type="button"

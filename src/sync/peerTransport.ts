@@ -1,5 +1,6 @@
 import Peer, { DataConnection } from 'peerjs';
 import { GameState } from '../types/game';
+import { ChunkReassembler, encodeForWebRTC } from './chunking';
 import {
   normalizeRoomCode,
   roomCodeToPeerId,
@@ -20,14 +21,23 @@ const PEER_CONFIG = {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
     ],
   },
 };
 
+function sendChunked(conn: DataConnection, payload: SyncMessage): void {
+  const frames = encodeForWebRTC(payload);
+  for (const frame of frames) {
+    conn.send(frame);
+  }
+}
+
 /**
- * Host-authoritative WebRTC P2P transport via PeerJS, paired with a
- * same-origin BroadcastChannel fast path so multi-tab local testing works
- * reliably even without external signaling access.
+ * Host-authoritative WebRTC P2P transport via PeerJS, paired with 14 KB
+ * SCTP-safe chunking, JSON serialization (iOS Safari safe), and a
+ * same-origin BroadcastChannel fast path.
  */
 export class PeerSyncTransport implements SyncTransport {
   readonly roomCode: string;
@@ -38,6 +48,7 @@ export class PeerSyncTransport implements SyncTransport {
   private peer: Peer | null = null;
   private hostConnection: DataConnection | null = null;
   private guestConnections = new Map<string, DataConnection>();
+  private reassemblers = new Map<string, ChunkReassembler>();
   private broadcastChannel: BroadcastChannel | null = null;
   private destroyed = false;
   private latestState: GameState | null = null;
@@ -58,6 +69,15 @@ export class PeerSyncTransport implements SyncTransport {
 
     this.initBroadcastChannel();
     this.initPeer();
+  }
+
+  private getReassembler(peerKey: string): ChunkReassembler {
+    let r = this.reassemblers.get(peerKey);
+    if (!r) {
+      r = new ChunkReassembler();
+      this.reassemblers.set(peerKey, r);
+    }
+    return r;
   }
 
   private initBroadcastChannel(): void {
@@ -101,7 +121,6 @@ export class PeerSyncTransport implements SyncTransport {
           ? new Peer(this.localPeerId, PEER_CONFIG)
           : new Peer(PEER_CONFIG);
     } catch {
-      // Fallback gracefully if PeerJS cannot initialize
       if (this.role === 'host') {
         this.callbacks.onStatusChange(
           'connected',
@@ -146,12 +165,10 @@ export class PeerSyncTransport implements SyncTransport {
 
     this.peer.on('error', (err) => {
       if (this.destroyed) return;
-      // If same-browser BroadcastChannel already connected, don't override with peer error
       if (this.localChannelConnected) return;
 
       const errType = (err as { type?: string })?.type;
       if (this.role === 'host' && this.broadcastChannel) {
-        // Still usable for same-browser tabs, warn user clearly
         this.callbacks.onStatusChange(
           'connected',
           '跨裝置伺服器忙碌中（本機分頁仍可同步）'
@@ -174,31 +191,44 @@ export class PeerSyncTransport implements SyncTransport {
   }
 
   private setupGuestConnection(conn: DataConnection): void {
-    conn.on('open', () => {
+    const pushState = () => {
       this.guestConnections.set(conn.peer, conn);
       if (this.latestState) {
-        conn.send({
-          type: 'STATE_SYNC',
-          state: this.latestState,
-          roomCode: this.roomCode,
-        } satisfies SyncMessage);
+        try {
+          sendChunked(conn, {
+            type: 'STATE_SYNC',
+            state: this.latestState,
+            roomCode: this.roomCode,
+          });
+        } catch {
+          // Ignore
+        }
       }
-    });
+    };
 
-    conn.on('data', (data) => {
+    if (conn.open) {
+      pushState();
+    } else {
+      conn.on('open', pushState);
+    }
+
+    conn.on('data', (raw) => {
       if (this.destroyed) return;
-      if (data && typeof data === 'object' && 'type' in data) {
-        this.callbacks.onMessage(data as SyncMessage, conn.peer);
+      const assembled = this.getReassembler(conn.peer).receive(raw);
+      if (assembled && typeof assembled === 'object' && 'type' in assembled) {
+        this.callbacks.onMessage(assembled as SyncMessage, conn.peer);
       }
     });
 
     conn.on('close', () => {
       this.guestConnections.delete(conn.peer);
+      this.reassemblers.delete(conn.peer);
       this.callbacks.onPeerDisconnected?.(conn.peer);
     });
 
     conn.on('error', () => {
       this.guestConnections.delete(conn.peer);
+      this.reassemblers.delete(conn.peer);
       this.callbacks.onPeerDisconnected?.(conn.peer);
     });
   }
@@ -206,27 +236,36 @@ export class PeerSyncTransport implements SyncTransport {
   private connectToHost(): void {
     if (!this.peer || this.destroyed) return;
     const hostPeerId = roomCodeToPeerId(this.roomCode);
-    const conn = this.peer.connect(hostPeerId, { reliable: true });
+    const conn = this.peer.connect(hostPeerId, {
+      reliable: true,
+      serialization: 'json',
+    });
     this.hostConnection = conn;
 
     conn.on('open', () => {
       if (this.destroyed) return;
       this.callbacks.onStatusChange('connected', '已連線至牌桌');
       for (const msg of this.pendingGuestMessages) {
-        conn.send(msg);
+        try {
+          sendChunked(conn, msg);
+        } catch {
+          // Ignore
+        }
       }
       this.pendingGuestMessages = [];
     });
 
-    conn.on('data', (data) => {
+    conn.on('data', (raw) => {
       if (this.destroyed) return;
-      if (data && typeof data === 'object' && 'type' in data) {
-        this.callbacks.onMessage(data as SyncMessage, hostPeerId);
+      const assembled = this.getReassembler(hostPeerId).receive(raw);
+      if (assembled && typeof assembled === 'object' && 'type' in assembled) {
+        this.callbacks.onMessage(assembled as SyncMessage, hostPeerId);
       }
     });
 
     conn.on('close', () => {
       if (this.destroyed || this.localChannelConnected) return;
+      this.reassemblers.delete(hostPeerId);
       this.callbacks.onStatusChange('disconnected', '已與房主斷開連線');
     });
 
@@ -247,7 +286,7 @@ export class PeerSyncTransport implements SyncTransport {
     for (const conn of this.guestConnections.values()) {
       if (conn.open) {
         try {
-          conn.send(message);
+          sendChunked(conn, message);
         } catch {
           // Ignore individual peer send errors
         }
@@ -268,7 +307,6 @@ export class PeerSyncTransport implements SyncTransport {
   }
 
   sendToHost(message: SyncMessage): void {
-    // Always try BroadcastChannel first for zero-latency same-origin tabs
     if (this.broadcastChannel) {
       try {
         this.broadcastChannel.postMessage({
@@ -283,7 +321,7 @@ export class PeerSyncTransport implements SyncTransport {
 
     if (this.hostConnection?.open) {
       try {
-        this.hostConnection.send(message);
+        sendChunked(this.hostConnection, message);
       } catch {
         this.pendingGuestMessages.push(message);
       }
@@ -302,6 +340,7 @@ export class PeerSyncTransport implements SyncTransport {
       }
     }
     this.guestConnections.clear();
+    this.reassemblers.clear();
 
     try {
       this.hostConnection?.close();

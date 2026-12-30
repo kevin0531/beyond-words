@@ -30,6 +30,7 @@ export interface UseDailyRoomSyncResult {
   peerCount: number;
   openRoom: () => void;
   joinRoom: (code: string) => void;
+  resyncNow: () => void;
   leaveRoom: () => void;
   pushTopicUpdate: (topic: DailyTopicRecord) => void;
   sendEntryToRoom: (entry: DailyEntry) => void;
@@ -212,6 +213,10 @@ export function useDailyRoomSync({
     }
   }, []);
 
+  const resyncNow = useCallback(() => {
+    transportRef.current?.ensureConnectedAndResync();
+  }, []);
+
   return {
     role,
     roomCode,
@@ -220,6 +225,7 @@ export function useDailyRoomSync({
     peerCount,
     openRoom,
     joinRoom,
+    resyncNow,
     leaveRoom: destroyTransport,
     pushTopicUpdate,
     sendEntryToRoom,

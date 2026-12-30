@@ -16,6 +16,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import { DailyTopicKind, GameSettings, GameState } from '../types/game';
+import { getCanonicalAppUrl } from '../sync/chunking';
 import {
   normalizeRoomCode,
   SessionMode,
@@ -100,7 +101,7 @@ export function LobbyScreen({
       setQrDataUrl('');
       return;
     }
-    const url = `${window.location.origin}${window.location.pathname}?room=${roomCode}`;
+    const url = `${getCanonicalAppUrl()}?room=${roomCode}`;
     void QRCode.toDataURL(url, {
       width: 240,
       margin: 2,
@@ -145,7 +146,7 @@ export function LobbyScreen({
 
   const handleCopyInvite = async () => {
     if (!roomCode) return;
-    const url = `${window.location.origin}${window.location.pathname}?room=${roomCode}`;
+    const url = `${getCanonicalAppUrl()}?room=${roomCode}`;
     try {
       await navigator.clipboard.writeText(url);
       setCopied(true);

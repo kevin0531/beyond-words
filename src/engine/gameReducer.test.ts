@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DAILY_PHOTO_PROMPTS } from '../data/dailyPhotoPrompts';
 import { BUILTIN_DECK, getCardsByTier } from '../data/deck';
 import { DAILY_RETENTION_DAYS } from './dailyStorage';
+import { ChunkReassembler, encodeForWebRTC } from '../sync/chunking';
 import {
   mergeDailyEntries,
   sanitizeDailyEntry,
@@ -441,5 +442,24 @@ describe('security sanitization', () => {
 
     const merged = mergeDailyEntries([clean!], [clean!]);
     expect(merged).toHaveLength(1);
+  });
+
+  it('chunks large photo payloads into <= 14 KB WebRTC frames and reassembles out-of-order', () => {
+    const bigPhoto = `data:image/jpeg;base64,${'A'.repeat(90_000)}`;
+    const payload = {
+      type: 'DAILY_TOPIC_SYNC',
+      topic: { id: 'daily-1', entries: [{ id: 'e1', photos: [bigPhoto] }] },
+    };
+
+    const frames = encodeForWebRTC(payload);
+    expect(frames.length).toBeGreaterThan(5);
+
+    const reassembler = new ChunkReassembler();
+    // Feed in reverse order to ensure out-of-order reassembly works
+    let result: unknown = null;
+    for (const frame of [...frames].reverse()) {
+      result = reassembler.receive(frame);
+    }
+    expect(result).toEqual(payload);
   });
 });

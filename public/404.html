@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="referrer" content="no-referrer" />
+    <title>言之外 Beyond Words — 導向中</title>
+    <script>
+      (function () {
+        var search = window.location.search || '';
+        var hash = window.location.hash || '';
+        var path = window.location.pathname;
+        var base = path.indexOf('/beyond-words/') === 0 ? '/beyond-words/' : '/';
+        window.location.replace(window.location.origin + base + search + hash);
+      })();
+    </script>
+  </head>
+  <body style="background:#141923;color:#edeae3;font-family:sans-serif;text-align:center;padding:48px;">
+    正在導向言之外 Beyond Words…
+  </body>
+</html>
