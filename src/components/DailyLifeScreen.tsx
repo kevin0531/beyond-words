@@ -213,13 +213,14 @@ export function DailyLifeScreen({
       roomSync.role === 'off'
     ) {
       autoJoinedRef.current = true;
+      setShowQrPanel(false);
       roomSync.joinRoom(initialRoomCode);
     }
   }, [loading, initialRoomCode, roomSync]);
 
-  // Generate QR Code whenever Host opens a sync room
+  // Generate QR Code whenever inside a sync room (so anyone in the room can invite others)
   useEffect(() => {
-    if (roomSync.role !== 'host' || !roomSync.roomCode) {
+    if (roomSync.role === 'off' || !roomSync.roomCode) {
       setQrDataUrl('');
       return;
     }
@@ -347,9 +348,7 @@ export function DailyLifeScreen({
     };
 
     await persistTopicLocally(updated);
-    if (roomSync.role === 'host') {
-      roomSync.pushTopicUpdate(updated);
-    } else if (roomSync.role === 'guest') {
+    if (roomSync.role !== 'off') {
       roomSync.sendEntryToRoom(newEntry);
     }
 
@@ -371,9 +370,7 @@ export function DailyLifeScreen({
       entries: activeTopic.entries.filter((e) => e.id !== entryId),
     };
     await persistTopicLocally(updated);
-    if (roomSync.role === 'host') {
-      roomSync.pushTopicUpdate(updated);
-    } else if (roomSync.role === 'guest') {
+    if (roomSync.role !== 'off') {
       roomSync.sendDeleteEntryToRoom(entryId);
     }
   };
@@ -654,15 +651,13 @@ export function DailyLifeScreen({
                   <RefreshCw className="w-3 h-3" />
                   重整
                 </button>
-                {roomSync.role === 'host' && (
-                  <button
-                    type="button"
-                    onClick={() => setShowQrPanel((v) => !v)}
-                    className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/15 text-[#EDEAE3] cursor-pointer"
-                  >
-                    {showQrPanel ? '收合 QR' : '顯示 QR'}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setShowQrPanel((v) => !v)}
+                  className="px-2.5 py-1 rounded-lg text-[11px] bg-white/10 hover:bg-white/15 text-[#EDEAE3] cursor-pointer"
+                >
+                  {showQrPanel ? '收合 QR' : '顯示 QR'}
+                </button>
                 <button
                   type="button"
                   onClick={roomSync.leaveRoom}
@@ -681,7 +676,7 @@ export function DailyLifeScreen({
               </p>
             )}
 
-            {roomSync.role === 'host' && showQrPanel && qrDataUrl && (
+            {showQrPanel && qrDataUrl && (
               <div className="flex items-center gap-3.5 bg-[#141923]/85 rounded-2xl p-3 border border-white/10">
                 <img
                   src={qrDataUrl}

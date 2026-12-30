@@ -4,6 +4,11 @@ import { BUILTIN_DECK, getCardsByTier } from '../data/deck';
 import { DAILY_RETENTION_DAYS } from './dailyStorage';
 import { ChunkReassembler, encodeForWebRTC } from '../sync/chunking';
 import {
+  decryptJsonPayload,
+  deriveRoomCrypto,
+  encryptJsonPayload,
+} from '../sync/crypto';
+import {
   mergeDailyEntries,
   sanitizeDailyEntry,
   sanitizeGuestAction,
@@ -461,5 +466,31 @@ describe('security sanitization', () => {
       result = reassembler.receive(frame);
     }
     expect(result).toEqual(payload);
+  });
+
+  it('encrypts and decrypts daily photo entries end-to-end with AES-256-GCM', async () => {
+    const roomA = await deriveRoomCrypto('ZGHF5A');
+    const roomB = await deriveRoomCrypto('zghf5a');
+    const otherRoom = await deriveRoomCrypto('XXXXXX');
+
+    expect(roomA.topicNamespace).toBe(roomB.topicNamespace);
+    expect(roomA.topicNamespace).not.toBe(otherRoom.topicNamespace);
+
+    const sampleEntry = {
+      id: 'entry-e2ee-1',
+      authorName: '小凱',
+      text: '剛拍下的晚餐照片',
+      photos: [`data:image/jpeg;base64,${'B'.repeat(40_000)}`],
+    };
+
+    const ciphertext = await encryptJsonPayload(roomA, sampleEntry);
+    expect(ciphertext).not.toContain('小凱');
+    expect(ciphertext).not.toContain('BBBBBB');
+
+    const decryptedByRoomB = await decryptJsonPayload(roomB, ciphertext);
+    expect(decryptedByRoomB).toEqual(sampleEntry);
+
+    const decryptedByWrongRoom = await decryptJsonPayload(otherRoom, ciphertext);
+    expect(decryptedByWrongRoom).toBeNull();
   });
 });
