@@ -28,7 +28,6 @@ import {
   GameState,
   TIER_ORDER,
 } from '../types/game';
-import { CustomCardModal } from './CustomCardModal';
 import { DelegateSheet } from './DelegateSheet';
 import { FlipCard } from './FlipCard';
 import { RemoteReplyPanel } from './RemoteReplyPanel';
@@ -62,7 +61,6 @@ export function TableScreen({
   const [rotated180, setRotated180] = useState(false);
   const [delegateOpen, setDelegateOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [customCardOpen, setCustomCardOpen] = useState(false);
 
   useWakeLock(true);
   const { tap } = useHaptics(state.settings.hapticsEnabled);
@@ -436,13 +434,6 @@ export function TableScreen({
         }
       />
 
-      <CustomCardModal
-        open={customCardOpen}
-        onClose={() => setCustomCardOpen(false)}
-        defaultTier={state.currentTier}
-        onAddCard={(card) => dispatch({ type: 'ADD_CUSTOM_CARD', card })}
-      />
-
       <SettingsDrawer
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -454,7 +445,6 @@ export function TableScreen({
         onUpdateSettings={(settings) =>
           dispatch({ type: 'UPDATE_SETTINGS', settings })
         }
-        onOpenCustomCard={() => setCustomCardOpen(true)}
         onResetCurrentTier={() =>
           dispatch({ type: 'RESET_TIER_DECK', tier: state.currentTier })
         }

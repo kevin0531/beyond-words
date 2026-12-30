@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { Check, Copy, Plus, RefreshCw, Unplug } from 'lucide-react';
+import { Check, Copy, RefreshCw, Unplug } from 'lucide-react';
 import { TIER_META } from '../data/deck';
 import { GameSettings, GameState } from '../types/game';
 import { SessionMode, SyncStatus } from '../sync/transport';
@@ -15,7 +15,6 @@ interface SettingsDrawerProps {
   syncStatus: SyncStatus;
   syncDetail: string;
   onUpdateSettings: (settings: Partial<GameSettings>) => void;
-  onOpenCustomCard: () => void;
   onResetCurrentTier: () => void;
   onConvertToLocal: () => void;
   onLeaveSession: () => void;
@@ -30,7 +29,6 @@ export function SettingsDrawer({
   syncStatus,
   syncDetail,
   onUpdateSettings,
-  onOpenCustomCard,
   onResetCurrentTier,
   onConvertToLocal,
   onLeaveSession,
@@ -70,7 +68,7 @@ export function SettingsDrawer({
       open={open}
       onClose={onClose}
       title="牌桌設定與玩法指南"
-      subtitle="隨時調整對話節奏、新增私房題目或邀請朋友加入同步房間。"
+      subtitle="隨時調整對話節奏、重洗牌堆或邀請朋友加入同步房間。"
     >
       <div className="space-y-5">
         {/* Sync Room Invite Box */}
@@ -232,32 +230,21 @@ export function SettingsDrawer({
         </div>
 
         {/* Deck Actions */}
-        <div className="grid grid-cols-2 gap-2 pt-3 border-t border-white/10">
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenCustomCard();
-            }}
-            className="py-2.5 px-3 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/15 text-[#EDEAE3] flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            新增私房題目
-          </button>
-          {canModifyRoomSettings && (
+        {canModifyRoomSettings && (
+          <div className="pt-3 border-t border-white/10">
             <button
               type="button"
               onClick={() => {
                 onResetCurrentTier();
                 onClose();
               }}
-              className="py-2.5 px-3 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/15 text-[#EDEAE3] flex items-center justify-center gap-1.5 cursor-pointer"
+              className="w-full py-2.5 px-3 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/15 text-[#EDEAE3] flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              重洗「{currentMeta.shortLabel}」
+              重洗「{currentMeta.shortLabel}」牌堆
             </button>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* Quick Rules Guide */}
         <div className="rounded-2xl bg-[#141923]/70 p-3.5 text-xs text-[#9DA6B8] space-y-1.5 leading-relaxed">

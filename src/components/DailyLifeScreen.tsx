@@ -6,7 +6,6 @@ import {
   FileJson,
   ImagePlus,
   Loader2,
-  Pencil,
   Send,
   Share2,
   Shuffle,
@@ -105,9 +104,6 @@ export function DailyLifeScreen({
   const [compressing, setCompressing] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
 
-  const [editingPrompt, setEditingPrompt] = useState<boolean>(false);
-  const [customPromptDraft, setCustomPromptDraft] = useState<string>('');
-
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [posterUrl, setPosterUrl] = useState<string>('');
   const [renderingPoster, setRenderingPoster] = useState<boolean>(false);
@@ -120,7 +116,6 @@ export function DailyLifeScreen({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setEditingPrompt(false);
     setStatusMessage('');
 
     void loadActiveDailyTopics().then(async (allLoaded) => {
@@ -202,21 +197,6 @@ export function DailyLifeScreen({
     showNotice(
       isPhotoMode ? '已換上新的身邊隨手拍主題' : '已為今天換上新的生活隨機主題'
     );
-  };
-
-  const handleSaveCustomPrompt = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeTopic || !customPromptDraft.trim()) return;
-    const updated: DailyTopicRecord = {
-      ...activeTopic,
-      kind,
-      promptId: `custom-${Date.now()}`,
-      category: isPhotoMode ? '自訂拍題' : '自訂主題',
-      prompt: customPromptDraft.trim(),
-    };
-    await persistTopicUpdate(updated);
-    setEditingPrompt(false);
-    showNotice('已更新今日主題文字');
   };
 
   const handleFilesSelected = async (
@@ -552,43 +532,16 @@ export function DailyLifeScreen({
               </span>
             </div>
 
-            {editingPrompt ? (
-              <form onSubmit={handleSaveCustomPrompt} className="space-y-2.5">
-                <textarea
-                  value={customPromptDraft}
-                  onChange={(e) => setCustomPromptDraft(e.target.value)}
-                  rows={3}
-                  maxLength={120}
-                  className="w-full rounded-xl bg-white border border-black/15 px-3 py-2 text-sm text-[#1E232E] focus:outline-none focus:border-[#1E232E]"
-                />
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setEditingPrompt(false)}
-                    className="px-3 py-1.5 rounded-lg text-xs text-[#586071] cursor-pointer"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#1E232E] text-[#F6F2EB] cursor-pointer"
-                  >
-                    儲存主題
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <div className="space-y-1.5">
-                <p className="font-serif-card text-xl font-semibold leading-[1.65] text-[#1E232E]">
-                  {activeTopic.prompt}
+            <div className="space-y-1.5">
+              <p className="font-serif-card text-xl font-semibold leading-[1.65] text-[#1E232E]">
+                {activeTopic.prompt}
+              </p>
+              {isPhotoMode && (
+                <p className="text-xs text-[#586071]">
+                  身旁唾手可得，不用擺拍，隨手拍一張再留句話就行！
                 </p>
-                {isPhotoMode && (
-                  <p className="text-xs text-[#586071]">
-                    身旁唾手可得，不用擺拍，隨手拍一張再留句話就行！
-                  </p>
-                )}
-              </div>
-            )}
+              )}
+            </div>
 
             <div className="flex items-center justify-between gap-2 pt-2 border-t border-black/10 flex-wrap">
               <div className="flex items-center gap-1.5">
@@ -599,17 +552,6 @@ export function DailyLifeScreen({
                 >
                   <Shuffle className="w-3.5 h-3.5" />
                   隨機換題
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCustomPromptDraft(activeTopic.prompt);
-                    setEditingPrompt(true);
-                  }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-black/[0.06] hover:bg-black/10 text-[#1E232E] transition-colors cursor-pointer"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                  自訂
                 </button>
               </div>
 

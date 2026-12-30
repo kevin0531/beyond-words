@@ -65,9 +65,9 @@ export function LobbyScreen({
   onLeaveRoom,
   onUpdateSettings,
 }: LobbyScreenProps) {
-  // Default homepage is Daily Life mode unless joining via room invite link
-  const [activeTab, setActiveTab] = useState<'daily' | 'photo' | 'local' | 'room'>(
-    () => (initialJoinCode || mode !== 'local' ? 'room' : 'daily')
+  // Default homepage is Daily Photo mode unless joining via room invite link
+  const [activeTab, setActiveTab] = useState<'photo' | 'daily' | 'local' | 'room'>(
+    () => (initialJoinCode || mode !== 'local' ? 'room' : 'photo')
   );
   const [roomSubTab, setRoomSubTab] = useState<'create' | 'join'>(() =>
     initialJoinCode ? 'join' : 'create'
@@ -213,27 +213,13 @@ export function LobbyScreen({
           </div>
         )}
 
-        {/* Mode Switcher Tabs (Daily Life default + Daily Photo right beside it) */}
+        {/* Mode Switcher Tabs (Daily Photo default + Daily Life + Card Game modes) */}
         {!inActiveRoomLobby && (
           <div
             role="tablist"
             aria-label="選擇遊玩模式"
             className="grid grid-cols-4 p-1 rounded-2xl bg-[#1D2432] border border-white/10 gap-1"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'daily'}
-              onClick={() => setActiveTab('daily')}
-              className={`py-2 px-1 rounded-xl text-[11px] font-medium flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
-                activeTab === 'daily'
-                  ? 'bg-[#F6F2EB] text-[#141923]'
-                  : 'text-[#9DA6B8] hover:text-[#EDEAE3]'
-              }`}
-            >
-              <CalendarHeart className="w-4 h-4 shrink-0" />
-              <span>每日主題</span>
-            </button>
             <button
               type="button"
               role="tab"
@@ -247,6 +233,20 @@ export function LobbyScreen({
             >
               <Camera className="w-4 h-4 shrink-0" />
               <span>每日拍照</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'daily'}
+              onClick={() => setActiveTab('daily')}
+              className={`py-2 px-1 rounded-xl text-[11px] font-medium flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                activeTab === 'daily'
+                  ? 'bg-[#F6F2EB] text-[#141923]'
+                  : 'text-[#9DA6B8] hover:text-[#EDEAE3]'
+              }`}
+            >
+              <CalendarHeart className="w-4 h-4 shrink-0" />
+              <span>每日主題</span>
             </button>
             <button
               type="button"
