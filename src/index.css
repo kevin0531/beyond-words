@@ -78,8 +78,13 @@
 }
 
 .card-face-front {
-  transform: rotateY(180deg);
+  transform: rotateY(180deg) translateZ(1px);
   pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.16s ease 0.16s,
+    visibility 0s linear 0.34s;
   background-color: var(--card-paper);
   background-image:
     radial-gradient(rgba(30, 35, 46, 0.03) 1px, transparent 0);
@@ -91,7 +96,13 @@
 }
 
 .card-face-back {
+  transform: rotateY(0deg) translateZ(1px);
   pointer-events: auto;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity 0.16s ease 0.16s,
+    visibility 0s linear 0s;
   background: linear-gradient(160deg, #1f2737 0%, #151b26 100%);
   box-shadow:
     0 24px 48px -18px rgba(0, 0, 0, 0.68),
@@ -100,10 +111,20 @@
 
 .card-inner.is-flipped .card-face-front {
   pointer-events: auto;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity 0.16s ease 0.2s,
+    visibility 0s linear 0.18s;
 }
 
 .card-inner.is-flipped .card-face-back {
   pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.14s ease 0.16s,
+    visibility 0s linear 0.3s;
 }
 
 /* Respect reduced motion for 3D card flip */
@@ -116,18 +137,30 @@
   .card-face-front {
     transform: none;
     opacity: 0;
+    visibility: hidden;
     pointer-events: none;
+    transition: opacity 0.18s ease;
+  }
+
+  .card-face-back {
+    transform: none;
+    opacity: 1;
+    visibility: visible;
     transition: opacity 0.18s ease;
   }
 
   .card-inner.is-flipped .card-face-front {
     opacity: 1;
+    visibility: visible;
     pointer-events: auto;
+    transition: opacity 0.18s ease;
   }
 
   .card-inner.is-flipped .card-face-back {
     opacity: 0;
+    visibility: hidden;
     pointer-events: none;
+    transition: opacity 0.18s ease;
   }
 }
 

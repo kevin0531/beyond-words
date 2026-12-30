@@ -74,7 +74,7 @@ export function FlipCard({
             <CardBackArt tier={tier} />
           </div>
 
-          <div className="relative z-10 text-center mt-2">
+          <div className="relative text-center mt-2">
             <span
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium tracking-wide"
               style={{
@@ -87,7 +87,7 @@ export function FlipCard({
             </span>
           </div>
 
-          <div className="relative z-10 text-center px-3">
+          <div className="relative text-center px-3">
             {isDepleted ? (
               <div className="space-y-3">
                 <p className="font-serif-card text-lg text-[#EDEAE3]">
@@ -137,7 +137,7 @@ export function FlipCard({
             )}
           </div>
 
-          <div className="relative z-10 text-[11px] text-[#9DA6B8]/80 mb-1">
+          <div className="relative text-[11px] text-[#9DA6B8]/80 mb-1">
             {meta.subtitle}
           </div>
         </div>
